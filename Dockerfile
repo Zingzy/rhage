@@ -6,14 +6,14 @@ ARG TARGETARCH
 ARG BLOOD_VERSION=v0.0.28
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    BLOOD_CC=clang-18 \
     PATH="/root/.local/bin:/root/.blood/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     gnupg \
-    clang \
-    lld \
+    lsb-release \
     build-essential \
     pkg-config \
     libx264-dev \
@@ -25,6 +25,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxrandr-dev \
     libxtst-dev \
     libgl-dev \
+    && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" > /etc/apt/sources.list.d/llvm-18.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends clang-18 lld-18 \
+    && ln -sf /usr/bin/clang-18 /usr/local/bin/clang \
+    && ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld \
+    && ln -sf /usr/bin/wasm-ld-18 /usr/local/bin/wasm-ld \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
@@ -33,13 +40,14 @@ WORKDIR /src
 COPY scripts/install-blood.sh ./scripts/install-blood.sh
 RUN chmod +x ./scripts/install-blood.sh && BLOOD_VERSION="${BLOOD_VERSION}" ./scripts/install-blood.sh
 
+COPY workspace.blood ./workspace.blood
 COPY packages/ ./packages/
 COPY apps/ ./apps/
 COPY web/ ./web/
 COPY Makefile ./Makefile
 
 RUN if [ -f packages/fec/package.blood ]; then \
-      (cd packages/fec && blood build --target wasm32-unknown-unknown --release -o ../../web/pulse-fec.wasm); \
+      (cd packages/fec && blood build --emit cdylib --target wasm32-unknown-unknown --release -o ../../web/pulse-fec.wasm); \
     fi && \
     node packages/ws_server/gen_assets.mjs
 

@@ -40,7 +40,7 @@ build-wasm: ## Build packages/fec as wasm32-unknown-unknown module and sync embe
 		echo "build-wasm: packages/fec/package.blood not found" >&2; exit 1; \
 	fi
 	@mkdir -p $(dir $(FEC_WASM))
-	cd packages/fec && blood build --target wasm32-unknown-unknown --release -o ../../$(FEC_WASM)
+	cd packages/fec && blood build --emit cdylib --target wasm32-unknown-unknown --release -o ../../$(FEC_WASM)
 	$(MAKE) sync-assets
 	@echo "Built $(FEC_WASM) and synced embedded assets"
 

@@ -15,9 +15,13 @@ env:
 jobs:
   pure-core:
     name: Pure Blood cores (proto, fec, flow, ws_server)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install clang and lld (Clang 18+)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: ./scripts/install-blood.sh
       - name: Add Blood to PATH
@@ -27,7 +31,7 @@ jobs:
 
   wasm-fec:
     name: WASM FEC build & Node test
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,30 +45,35 @@ jobs:
         run: ./scripts/install-blood.sh
       - name: Add Blood to PATH
         run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Build packages/fec to wasm32-unknown-unknown and verify assets.blood freshness
+      - name: Verify embedded assets.blood matches committed web/
         run: |
-          make build-wasm
           node packages/ws_server/gen_assets.mjs
           if ! git diff --exit-code -- packages/ws_server/src/assets.blood; then
-            echo "ERROR: packages/ws_server/src/assets.blood is stale; run 'make build-wasm' and commit the updated file" >&2
+            echo "ERROR: packages/ws_server/src/assets.blood is stale; run 'make sync-assets' and commit the updated file" >&2
             exit 1
           fi
-      - name: Verify WASM module in Node
+      - name: Build packages/fec to wasm32-unknown-unknown and verify in Node
         run: |
+          (cd packages/fec && blood build --emit cdylib --target wasm32-unknown-unknown --release -o /tmp/ci-fec.wasm)
           node --input-type=module -e '
             import assert from "node:assert/strict";
             import fs from "node:fs";
-            const bytes = fs.readFileSync("web/pulse-fec.wasm");
-            assert.ok(bytes.byteLength > 8, "wasm empty");
-            assert.deepEqual([...bytes.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], "valid wasm magic");
-            const { instance } = await WebAssembly.instantiate(bytes, {});
-            assert.ok(instance.exports, "exports present");
-            console.log("WASM OK:", bytes.byteLength, "bytes, exports:", Object.keys(instance.exports));
+            for (const p of ["web/pulse-fec.wasm", "/tmp/ci-fec.wasm"]) {
+              const bytes = fs.readFileSync(p);
+              assert.ok(bytes.byteLength > 8, p + " wasm empty");
+              assert.deepEqual([...bytes.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], p + " valid wasm magic");
+              const mod = await WebAssembly.compile(bytes);
+              assert.deepEqual(WebAssembly.Module.imports(mod), [], p + " must have zero imports");
+              const instance = await WebAssembly.instantiate(mod, {});
+              assert.equal(typeof instance.exports.pulse_cauchy_encode_parity, "function");
+              assert.equal(typeof instance.exports.pulse_cauchy_recover, "function");
+              console.log("WASM OK:", p, bytes.byteLength, "bytes, exports:", Object.keys(instance.exports));
+            }
           '
 
   web-sdk:
     name: Web SDK (@zingzy/rhage-client)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -78,14 +87,13 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux X11, libx264, Opus, and Xvfb dependencies
+      - name: Install Clang 18, LLD 18, X11, libx264, Opus, and Xvfb dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ca-certificates \
             curl \
-            clang \
-            lld \
+            gnupg \
             build-essential \
             pkg-config \
             binutils \
@@ -100,6 +108,14 @@ jobs:
             libgl-dev \
             xsel \
             xvfb
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm-18.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          sudo ln -sf /usr/bin/wasm-ld-18 /usr/local/bin/wasm-ld
+          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: ./scripts/install-blood.sh
       - name: Add Blood to PATH

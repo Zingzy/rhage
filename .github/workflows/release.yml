@@ -16,7 +16,7 @@ env:
 jobs:
   verify:
     name: Verify core tests, Web SDK, WASM FEC & embedded assets
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -34,14 +34,24 @@ jobs:
         run: make test-core
       - name: Run canonical Web SDK tests
         run: make test-sdk
-      - name: Build WASM FEC and verify assets.blood freshness
+      - name: Verify embedded assets.blood freshness and wasm32 build
         run: |
-          make build-wasm
           node packages/ws_server/gen_assets.mjs
           if ! git diff --exit-code -- packages/ws_server/src/assets.blood; then
-            echo "ERROR: packages/ws_server/src/assets.blood is stale; run 'make build-wasm' and commit the updated file" >&2
+            echo "ERROR: packages/ws_server/src/assets.blood is stale; run 'make sync-assets' and commit the updated file" >&2
             exit 1
           fi
+          (cd packages/fec && blood build --emit cdylib --target wasm32-unknown-unknown --release -o /tmp/ci-fec.wasm)
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            const bytes = fs.readFileSync("/tmp/ci-fec.wasm");
+            const mod = await WebAssembly.compile(bytes);
+            assert.deepEqual(WebAssembly.Module.imports(mod), []);
+            const inst = await WebAssembly.instantiate(mod, {});
+            assert.equal(typeof inst.exports.pulse_cauchy_encode_parity, "function");
+            assert.equal(typeof inst.exports.pulse_cauchy_recover, "function");
+          '
 
   build-linux-x86_64:
     name: Build Linux x86_64 (Ubuntu 22.04 glibc 2.35)
@@ -49,13 +59,21 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install build deps
+      - name: Install build deps and Clang 18
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl clang lld build-essential pkg-config binutils \
+            ca-certificates curl gnupg build-essential pkg-config binutils \
             libx264-dev libopus0 libx11-dev libxext-dev libxdamage-dev \
             libxfixes-dev libxrandr-dev libxtst-dev libgl-dev
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm-18.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          sudo ln -sf /usr/bin/wasm-ld-18 /usr/local/bin/wasm-ld
+          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: ./scripts/install-blood.sh
       - name: Add Blood to PATH
@@ -95,13 +113,21 @@ jobs:
     runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
-      - name: Install build deps
+      - name: Install build deps and Clang 18
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl clang lld build-essential pkg-config binutils \
+            ca-certificates curl gnupg build-essential pkg-config binutils \
             libx264-dev libopus0 libx11-dev libxext-dev libxdamage-dev \
             libxfixes-dev libxrandr-dev libxtst-dev libgl-dev
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm-18.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          sudo ln -sf /usr/bin/wasm-ld-18 /usr/local/bin/wasm-ld
+          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: ./scripts/install-blood.sh
       - name: Add Blood to PATH

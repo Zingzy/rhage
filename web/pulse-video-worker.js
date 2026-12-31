@@ -4,7 +4,7 @@ export const FLAG_IS_KEY = 0x01, FLAG_IS_PAINTOVER = 0x02, FLAG_IS_444 = 0x04;
 export const MAGIC_AUDIO_04 = 0x04, HEADER_SIZE_04 = 20, AUDIO_CODEC_PCM16 = 1, AUDIO_CODEC_OPUS = 2;
 export const MAGIC_CURSOR_09 = 0x09, HEADER_SIZE_09 = 13, CURSOR_MAX_DIM = 256, DEFAULT_MAX_TIMEWARP_PX = 200;
 export const MAGIC_FEC_53 = 0x53, HEADER_SIZE_53 = 20, FEC_FLAG_KEY = 0x01, FEC_FLAG_PARITY = 0x02, FEC_FLAG_UDP = 0x04, FEC_FLAG_MULTI = 0x08;
-export const WT_FETCH_TIMEOUT_MS = 700, WT_READY_TIMEOUT_MS = 1200, DEFAULT_WATCHDOG_MS = 6000, DEFAULT_PING_MS = 2000;
+export const WT_FETCH_TIMEOUT_MS = 2500, WT_READY_TIMEOUT_MS = 4000, DEFAULT_WATCHDOG_MS = 6000, DEFAULT_PING_MS = 2000;
 const defaultNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 const absNow = () => (typeof performance !== "undefined" ? (performance.timeOrigin || 0) + performance.now() : Date.now());
 const clampVal = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -92,7 +92,7 @@ export class CauchyFecReassembler {
 }
 export async function loadOptionalFecWasm(url, fetchImpl = globalThis.fetch) {
   if (!url || typeof fetchImpl !== "function" || typeof WebAssembly === "undefined") return null;
-  const ac = typeof AbortController === "function" ? new AbortController() : null, t = ac ? setTimeout(() => ac.abort(), 700) : 0;
+  const ac = typeof AbortController === "function" ? new AbortController() : null, t = ac ? setTimeout(() => ac.abort(), 3000) : 0;
   try { const res = await fetchImpl(url, { cache: "no-store", ...(ac ? { signal: ac.signal } : {}) }); const ex = res?.ok ? (await WebAssembly.instantiate(await res.arrayBuffer(), {}))?.instance?.exports || null : null; if (typeof ex?.__wasm_call_ctors === "function") ex.__wasm_call_ctors(); return ex; } catch { return null; } finally { if (t) clearTimeout(t); }
 }
 export function parseCertHash(input) {

@@ -6,7 +6,7 @@ pub const WT_FEC_DATAGRAM_BYTES: u64 = 1150
 pub const MAX_PUNCH_BODY_BYTES: u64 = 4096
 pub const MAX_PUNCH_PER_SEC: u64 = 30
 pub const MAX_STUN_REPLIES_PER_SEC: u64 = 64
-pub const WT_DEFAULT_MIN_CWND: u64 = 32 * 1024
+pub const WT_DEFAULT_MIN_CWND: u64 = 256 * 1024
 
 pub struct RhageWTConfig {
     pub bind_v4: str = "0.0.0.0"

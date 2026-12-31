@@ -257,7 +257,7 @@ const MAX_ACK_DELAY: u64 = 25_000_000
 const MAX_LOCAL_CIDS: u64 = 4
 /// Packets under one key before this side turns it: well below AES-GCM's 2^23 (RFC 9001, 6.6).
 const TURN_AFTER: u64 = 4194304
-const MAX_DATAGRAMS: u64 = 1024
+const MAX_DATAGRAMS: u64 = 192
 const MAX_CRYPTO: u64 = 262144
 
 fn Space.new() -> Space {

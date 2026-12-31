@@ -66,6 +66,7 @@ priv linear struct LinuxBackend {
     height: i32
     fps: i32
     bitrate_kbps: i32
+    want_444: bool
     chroma_444: bool
 }
 
@@ -309,6 +310,7 @@ priv fn open_linux_backend(cfg: ServeConfig) -> LinuxBackend needs { rhage_captu
         height: eff_h
         fps: cfg.fps
         bitrate_kbps: cfg.bitrate_kbps
+        want_444: want_444
         chroma_444: want_444
     }
 }
@@ -514,6 +516,14 @@ pub fn HostEngine.negotiate_caps(
                 let ok = try { l.v8.set_chroma_444(false)?; true } catch { _ => false }
                 if ok {
                     l.chroma_444 = false
+                    e.epoch += 1
+                    e.frame_id = 0
+                    changed = true
+                }
+            } else if l.want_444 && !l.chroma_444 && (h264_444 is .Some(true)) {
+                let ok = try { l.v8.set_chroma_444(true)?; true } catch { _ => false }
+                if ok {
+                    l.chroma_444 = true
                     e.epoch += 1
                     e.frame_id = 0
                     changed = true

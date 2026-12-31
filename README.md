@@ -15,16 +15,54 @@ No Electron or native viewer required. No OpenSSL, `quiche`, or `ngtcp2`. No WAS
 
 ---
 
+## By the Numbers
+
+| Dimension | `rhage` (`v0.1.0`) | Multiplier / Advantage |
+| --- | ---: | --- |
+| **Chroma fidelity** | Full `4:4:4` (100% U/V) | **`4x` more chroma pixels** than `4:2:0` (`1280x720` vs `640x360` chroma planes) |
+| **Download size** | **`1.25 MB`** macOS / **`1.35 MB`** Linux tarball | **`6.7x` smaller** than Sunshine (`9.0 MB`), **`19.5x-60x` smaller** than RustDesk (`26.3-82.0 MB`), **`11x+` smaller** than Selkies `pixelflux` alone (`14.8 MB`) |
+| **Binary footprint** | **`2.34 MB`** macOS / **`2.7 MB`** Linux unpacked | **`3.5x` smaller** than our prior Go server (`8.27 MB`); zero third-party runtime dylibs |
+| **Cold start** | **`17.49 ms`** p50 to `/health` | **`50x-170x` faster** than Python/GStreamer (~1-3 s) or Guacamole Tomcat JVM (~3-10 s) |
+| **Idle memory** | **`9.78 MB`** RSS (`36.72 MB` @ 1080p60 HEVC 4:4:4) | **`38.5%` less idle RAM** than Go (`15.89 MB`), **`6x-50x` less** than Sunshine/RustDesk/Selkies/Guacamole stacks |
+| **Encode speed** | **`1.15 ms`** (`libx264` 4:4:4) / **`3.08 ms`** (VT HEVC 4:4:4) | **`5.4x-14x` faster** than a 16.67 ms 60 fps frame budget; **`-83.3%`** recovery spike with intra-refresh |
+| **GPU color conversion** | **`0.47 ms`** (`474 us`, Metal `444f` 720p) | **`35x` faster** than a 60 fps frame budget |
+| **Glass-to-glass latency** | **`17.98 ms`** median @ `58.0 fps` (Chrome 159 WT) | **~1.1 frames** end-to-end; `0` freezes >100 ms |
+| **20% bursty loss (`burst=4`)** | **`0` QUIC stalls**, `0` stream fallbacks | **`0` retransmit RTT stalls** (on a `269 ms` US-to-India link, TCP/WS stalls `270-540 ms` per drop; Cauchy FEC recovers in `<1 ms`) |
+| **Browser WASM** | **`13.4 KiB`** (`0` imports, FEC only) | **`50x-200x` smaller** than shipping an FFmpeg/OpenH264 WASM pixel decoder |
+
+### Release Package Size & Frame-Time Budget
+
+```mermaid
+xychart-beta
+  title "Linux x86_64 Release Download Size (MB, lower is better)"
+  x-axis ["rhage v0.1.0", "KasmVNC 1.5.2", "Sunshine", "Selkies pixelflux", "RustDesk 1.5.5"]
+  y-axis "Compressed Package Size (MB)" 0 --> 28
+  bar [1.35, 2.38, 9.0, 14.82, 26.34]
+```
+
+```mermaid
+xychart-beta
+  title "Per-Frame Processing Time vs 60 fps Budget (ms, lower is better)"
+  x-axis ["Metal 444f CSC", "Linux x264 4:4:4", "Apple VT HEVC 4:4:4", "60 fps Frame Budget"]
+  y-axis "Milliseconds" 0 --> 18
+  bar [0.47, 1.15, 3.08, 16.67]
+```
+
+> Upstream Linux package sizes come directly from GitHub Releases (`kasmtech/KasmVNC` v1.5.2 `.deb`, `LizardByte/Sunshine` v2026.914 `.pkg.tar.zst`, `selkies-project/selkies` v2.3.2 `pixelflux` wheel excluding Python/GStreamer, `rustdesk/rustdesk` v1.5.5 `.pkg.tar.zst`). Live Linux streaming on an 8 GB Hetzner VM in Ashburn, VA (`1440x900 @ 60 fps` H.264 4:4:4 software `libx264` streaming Chrome to India over `269 ms` direct WebTransport UDP) measured `107 MB` RSS and `30%` of 1 vCPU with zero GPU.
+
+---
+
 ## How `rhage` Compares
 
 | Feature | **rhage** | **noVNC** | **Apache Guacamole** | **KasmVNC** | **Selkies-GStreamer** | **Sunshine + Moonlight** | **RustDesk** | **Parsec** |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Default Chroma** | **4:4:4** | RGB / Tight (high BW) | PNG / WebP / JPEG | WebP / JPEG | 4:2:0 (4:4:4 opt-in) | 4:2:0 (HEVC 4:4:4 opt-in) | 4:2:0 (4:4:4 opt-in) | 4:2:0 (4:4:4 paid) |
+| **Linux Package Size** | **1.35 MB** (2.7 MB bin) | Xvnc + Python stack | Tomcat JVM + guacd | 2.38 MB (+ Perl/Xorg) | 14.8 MB wheel + Python + GStreamer | 9.0 MB (+ Moonlight client) | 26.3-82.0 MB | Proprietary |
+| **Idle Server RAM** | **9.78 MB** (macOS) | ~50-120 MB | ~250-500 MB (JVM) | ~60-150 MB | ~150-300 MB | ~60-120 MB | ~80-150 MB | ~80-150 MB |
+| **Cold Start** | **17.49 ms** | ~300-800 ms | ~3-10 s (Tomcat) | ~500 ms-1 s | ~1-3 s (GStreamer) | ~200-500 ms | ~300-800 ms | ~500 ms+ |
 | **Browser Client** | Native WebCodecs (`<rhage-viewer>`) | JS Canvas | JS Canvas | JS / WASM | WebRTC `<video>` | Native app required | Native app (web beta) | Native app required |
-| **Transport** | **HTTP/3 WebTransport datagrams + Cauchy FEC** (WS fallback) | TCP / WebSocket | TCP / WebSocket | TCP / WebSocket | WebRTC (ICE/SDP/SRTP) | UDP RTP + FEC | TCP / UDP relay | Proprietary BUD (UDP) |
-| **No TCP HoL Blocking** | Yes (QUIC datagrams) | No | No | No | Yes | Yes | Partial | Yes |
-| **Server Footprint** | **2.34 MB binary, 9.78 MB idle RAM** | Xvnc + websockify | Tomcat + guacd (Java + C) | Custom Xorg server | Python + GStreamer + Coturn | C++ daemon (~40-80 MB) | Rust daemon + relay | Proprietary daemon |
-| **Embeddable Web SDK** | Yes (`<rhage-viewer>`, zero deps) | RFB class | Custom client API | Iframe / viewer | WebRTC frontend | No | No | SDK (enterprise) |
+| **Transport & Loss Recovery** | **HTTP/3 WebTransport datagrams + Cauchy FEC** (WS fallback) | TCP / WebSocket (HoL stalls) | TCP / WebSocket (HoL stalls) | TCP / WebSocket (HoL stalls) | WebRTC (ICE/SDP/SRTP) | UDP RTP + FEC | TCP / UDP relay | Proprietary BUD (UDP) |
+| **Embeddable Web SDK** | **Yes** (`<rhage-viewer>`, 13.4 KiB WASM, 0 deps) | RFB class | Custom client API | Iframe / viewer | WebRTC frontend | No | No | Enterprise SDK |
 | **macOS Apple Silicon HW 4:4:4** | VideoToolbox HEVC 4:4:4 + Metal `444f` | Screen Sharing (VNC) | VNC bridge | Linux only | Linux only | Software / 4:2:0 | Yes | macOS host (4:2:0) |
 | **Linux Capture / Encode** | X11 SHM / PipeWire + `libx264` 4:4:4 / NVENC / VA-API | Xvnc | Xrdp / VNC | Built-in X server | X11 / PipeWire + GStreamer | KMS / X11 / NVENC / VA-API | X11 / Wayland | Windows / macOS |
 

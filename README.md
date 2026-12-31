@@ -11,6 +11,8 @@ Zero Go. Zero `quiche`/`ngtcp2`/OpenSSL. Zero pixel-decoding WASM in the browser
 - **Cauchy GF(2^8) MDS FEC** over WebTransport datagrams (native Blood server + **zero-import Blood WASM** client accelerator, pure JS fallback)
 - **Glass-to-glass latency**: `17.98 ms` median over WebTransport into Chrome 159 at 58 fps (`0` freezes)
 
+![4:2:0 vs 4:4:4 chroma comparison](docs/assets/chroma-420-vs-444.png)
+
 ---
 
 ## Blood `rhage` vs Go `pulse` (Measured on Apple M5, macOS arm64)
@@ -30,6 +32,8 @@ Measured head-to-head against the stripped Go baseline (`Zingzy/pulse@dcaf367`) 
 Live Chrome 159 E2E (`--demo --demo-audio`, pure-Blood WebTransport):
 - **Clean link:** `58.0 fps`, `17.98 ms` p50 glass-to-glass barcode latency (`209/209` valid), `0` freezes >100ms, `0` skips, `fecWasmLoaded=true`, `audioFrames=169`.
 - **20% bursty UDP loss (`burst=4`, both `s2c` and bidirectional via `udp-loss-proxy.mjs`):** steady `234-282 pkt/s` QUIC datagram delivery with zero stalls, live WASM Cauchy FEC recovery (`33-35` recovered frames in 5s), `wtUniFallbacks=0`.
+
+Full tables, native Metal/VideoToolbox/`libx264`/WASM microbenchmarks, and reproducibility commands live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ---
 
@@ -146,6 +150,16 @@ make build-linux   # Linux x86_64/arm64 (glibc 2.35 compatible) -> bin/rhage
 make test-parity
 make bench-vs-go
 ```
+
+---
+
+## Standalone Blood Packages
+
+Three of `rhage`'s core networking and erasure-coding stacks are also published as standalone Blood `v0.0.28` packages:
+
+- [`Zingzy/blood-fec`](https://github.com/Zingzy/blood-fec) - Pure sans-I/O GF(2^8) Cauchy MDS FEC + adaptive Gilbert-Elliott controller (`caps: []`, compiles to a zero-import `wasm32-unknown-unknown` codec)
+- [`Zingzy/blood-ws-server`](https://github.com/Zingzy/blood-ws-server) - Pure-Blood HTTP/1.1 + RFC 6455 WebSocket server with constant-time token auth and Origin validation
+- [`Zingzy/blood-webtransport`](https://github.com/Zingzy/blood-webtransport) - Pure-Blood HTTP/3 WebTransport server (`vtls` TLS 1.3 + QUIC v1 + HTTP/3 + 13-day ECDSA P-256 cert + STUN/ICE + batched UDP)
 
 ---
 

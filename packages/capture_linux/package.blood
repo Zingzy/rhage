@@ -1,0 +1,32 @@
+Package {
+    name: "rhage_capture_linux"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Env, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "v8_*",
+            "rhage_*",
+            "pulse_nvenc_*",
+            "pulse_vaapi_*",
+            "pulse_pw_*",
+        ]
+        common: Link {
+            include_dirs: ["native"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+        }
+        macos: Link {
+            c_sources: ["native/linux_stubs.c"]
+        }
+        linux: Link {
+            c_sources: [
+                "native/v8_engine.c",
+                "native/rhage_x11.c",
+                "native/rhage_opus.c",
+                "native/nvenc_loader.c",
+                "native/vaapi_loader.c",
+                "native/pipewire_loader.c",
+            ]
+            libs: ["x264", "X11", "Xext", "Xdamage", "Xfixes", "Xrandr", "Xtst", "dl", "m", "pthread"]
+        }
+    }
+}

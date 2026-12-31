@@ -1,0 +1,239 @@
+namespace rhage_capture_linux;
+
+@derive(std.Eq, std.Show)
+pub struct DoctorCheck {
+    pub name: str,
+    pub status: str,
+    pub detail: str,
+}
+
+pub fn check_libx264() -> DoctorCheck needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.Command {
+        program: "pkg-config",
+        args: ["--modversion", "x264"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 2000000000,
+    }
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return DoctorCheck {
+            name: "libx264",
+            status: "warn",
+            detail: "pkg-config not found on PATH",
+        },
+        std.sys.Nonzero { .. } => return DoctorCheck {
+            name: "libx264",
+            status: "warn",
+            detail: "x264 pkg-config metadata not found",
+        },
+    }
+    let ver: str = out.stdout.trim()
+    DoctorCheck {
+        name: "libx264",
+        status: "ok",
+        detail: "version $ver (High 4:4:4 Predictive)",
+    }
+}
+
+pub fn check_libopus() -> DoctorCheck needs { LinuxNative } {
+    let is_linux: bool = LinuxNative.platform_is_linux() != 0
+    if (!is_linux) {
+        return DoctorCheck {
+            name: "libopus",
+            status: "skip",
+            detail: "non-Linux host (dlopen libopus.so.0 checked on Linux)",
+        }
+    }
+    if (LinuxNative.opus_probe() != 0) {
+        DoctorCheck {
+            name: "libopus",
+            status: "ok",
+            detail: "libopus.so.0 loaded via dlopen (zero DT_NEEDED)",
+        }
+    } else {
+        DoctorCheck {
+            name: "libopus",
+            status: "warn",
+            detail: "libopus.so.0 unavailable via dlopen (PCM16LE fallback active)",
+        }
+    }
+}
+
+fn probe_x11_raw(display: str) -> Option<RhageX11ProbeResult> needs { LinuxNative } {
+    let probe: RhageX11ProbeResult = zero_x11_probe_result()
+    let rc: i32 = provide { std.mem.Arena } {
+        let c_disp: std.ffi.CStr = std.ffi.CStr.from_str(display) catch {
+            std.Malformed { .. } => return .None
+        }
+        LinuxNative.x11_probe(c_disp, mut probe)
+    }
+    if (rc <= 0 || probe.connected == 0) {
+        .None
+    } else {
+        .Some(probe)
+    }
+}
+
+pub fn check_x11_extensions(display: str) -> Vec<DoctorCheck> needs { LinuxNative } {
+    let checks: Vec<DoctorCheck> = Vec.new()
+    if (LinuxNative.platform_is_linux() == 0) {
+        checks.push(DoctorCheck {
+            name: "x11-display",
+            status: "skip",
+            detail: "non-Linux host (X11 capture runs on Linux)",
+        })
+        checks.push(DoctorCheck {
+            name: "x11-extensions",
+            status: "skip",
+            detail: "XDamage/XFixes/XRandR checked on Linux",
+        })
+        return checks
+    }
+
+    let .Some(probe) = probe_x11_raw(display) else {
+        checks.push(DoctorCheck {
+            name: "x11-display",
+            status: "warn",
+            detail: "display $display unreachable",
+        })
+        checks.push(DoctorCheck {
+            name: "x11-extensions",
+            status: "skip",
+            detail: "display unavailable",
+        })
+        return checks
+    }
+
+    checks.push(DoctorCheck {
+        name: "x11-display",
+        status: "ok",
+        detail: "$display (${probe.width}x${probe.height} depth=${probe.depth})",
+    })
+
+    let parts: Vec<str> = Vec.new()
+    let missing: i32 = 0
+    if (probe.xdamage_ok != 0) {
+        parts.push("XDamage=${probe.xdamage_major}.${probe.xdamage_minor}")
+    } else {
+        parts.push("XDamage=missing")
+        missing += 1
+    }
+    if (probe.xfixes_ok != 0) {
+        parts.push("XFixes=${probe.xfixes_major}.${probe.xfixes_minor}")
+    } else {
+        parts.push("XFixes=missing")
+        missing += 1
+    }
+    if (probe.xrandr_ok != 0) {
+        parts.push("XRandR=${probe.xrandr_major}.${probe.xrandr_minor}")
+    } else {
+        parts.push("XRandR=missing")
+        missing += 1
+    }
+
+    checks.push(DoctorCheck {
+        name: "x11-extensions",
+        status: if (missing > 0) { "warn" } else { "ok" },
+        detail: std.text.join(parts, ", "),
+    })
+    checks
+}
+
+pub fn format_gpu_doctor_check(caps: GpuCapabilities) -> DoctorCheck {
+    let nv_opt: Option<EncoderBackendInfo> = find_encoder_info(caps, "nvenc")
+    let va_opt: Option<EncoderBackendInfo> = find_encoder_info(caps, "vaapi")
+    let x264_opt: Option<EncoderBackendInfo> = find_encoder_info(caps, "libx264-444")
+    let pw_opt: Option<CaptureBackendInfo> = find_capture_info(caps, "pipewire-dmabuf")
+    let x11_opt: Option<CaptureBackendInfo> = find_capture_info(caps, "x11-shm")
+
+    let nv_avail: bool = match (nv_opt) { .Some(v) => v.available, .None => false }
+    let nv_444: bool = match (nv_opt) { .Some(v) => v.supports_hevc_444 || v.supports_h264_444, .None => false }
+    let va_avail: bool = match (va_opt) { .Some(v) => v.available, .None => false }
+    let va_dev: str = match (va_opt) { .Some(v) => v.device_path.clone(), .None => "" }
+    let pw_avail: bool = match (pw_opt) { .Some(v) => v.available, .None => false }
+    let x11_avail: bool = match (x11_opt) { .Some(v) => v.available, .None => false }
+    let x264_avail: bool = match (x264_opt) { .Some(v) => v.available, .None => false }
+
+    let nv_str: str = if (nv_avail) { if (nv_444) { "ok(444)" } else { "ok" } } else { "off" }
+    let va_str: str = if (va_avail) { if (va_dev.is_empty()) { "ok" } else { "ok($va_dev)" } } else { "off" }
+    let pw_str: str = if (pw_avail) { "ok(dmabuf)" } else { "off" }
+    let x11_str: str = if (x11_avail) { "ok" } else { "off" }
+    let x264_str: str = if (x264_avail) { "fallback" } else { "off" }
+    let preferred: str = if (caps.preferred_encoder.is_empty()) { "libx264-444" } else { caps.preferred_encoder.clone() }
+
+    if (!caps.is_linux) {
+        return DoctorCheck {
+            name: "linux-gpu",
+            status: "skip",
+            detail: "nvenc=$nv_str vaapi=$va_str pipewire=$pw_str x11=$x11_str x264=$x264_str (preferred=$preferred, non-Linux host)",
+        }
+    }
+    if (nv_avail || va_avail) {
+        let mode: str = if (caps.zero_copy_ready) { "zero-copy" } else { "host-upload" }
+        return DoctorCheck {
+            name: "linux-gpu",
+            status: "ok",
+            detail: "nvenc=$nv_str vaapi=$va_str pipewire=$pw_str x11=$x11_str x264=$x264_str (preferred=${caps.preferred_capture}->$preferred, ${caps.recommended_codec} ${caps.recommended_chroma}, $mode)",
+        }
+    }
+    DoctorCheck {
+        name: "linux-gpu",
+        status: "warn",
+        detail: "nvenc=$nv_str vaapi=$va_str pipewire=$pw_str x11=$x11_str x264=$x264_str (preferred=$preferred, software fallback)",
+    }
+}
+
+pub fn check_linux_gpu() -> DoctorCheck needs { LinuxNative, std.sys.Fs, std.sys.Env } {
+    format_gpu_doctor_check(probe_linux_gpu())
+}
+
+pub fn check_udp_bind(target: str) -> DoctorCheck needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.bind_udp(addr)?
+    }
+    let .Ok(fd) = fd_res else {
+        return DoctorCheck {
+            name: "udp-quic",
+            status: "fail",
+            detail: "udp bind failed on 127.0.0.1:0",
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let label: str = if (target.trim().is_empty()) { "disabled" } else { target.trim() }
+    DoctorCheck {
+        name: "udp-quic",
+        status: "ok",
+        detail: "bind ok (probe=127.0.0.1:0, target=$label)",
+    }
+}
+
+pub fn run_doctor_checks(
+    display: str,
+    wt_listen: str,
+) -> Vec<DoctorCheck> needs { LinuxNative, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net } {
+    let checks: Vec<DoctorCheck> = Vec.new()
+    let plat_detail: str = if (LinuxNative.platform_is_linux() != 0) {
+        "linux (native X11/SHM/x264/dlopen enabled)"
+    } else {
+        "non-linux (stubbed native Linux shims)"
+    }
+    checks.push(DoctorCheck { name: "platform", status: "ok", detail: plat_detail })
+    for c in check_x11_extensions(display) {
+        checks.push(c.clone())
+    }
+    checks.push(check_linux_gpu())
+    checks.push(check_libx264())
+    checks.push(check_libopus())
+    checks.push(check_udp_bind(wt_listen))
+    checks
+}
+
+pub fn format_doctor_table(checks: [DoctorCheck]) -> str {
+    let out: str = "CHECK\tSTATUS\tDETAIL\n"
+    for c in checks {
+        out.push("${c.name}\t${c.status}\t${c.detail}\n")
+    }
+    out
+}

@@ -1,0 +1,303 @@
+namespace rhage_capture_linux;
+
+pub const WIRE_MAGIC_CURSOR: u8 = 0x09
+pub const CURSOR_WIRE_HEADER_LEN: u64 = 13
+pub const CURSOR_MAX_DIM: u16 = 256
+
+const CURSOR_FNV_OFFSET_32: u32 = 2166136261
+const CURSOR_FNV_PRIME_32: u32 = 16777619
+
+@derive(std.Eq, std.Show)
+pub struct CursorFrame {
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub hash: u32,
+    pub rgba: Vec<u8>,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct CursorDedupStats {
+    pub sent: u64,
+    pub deduped: u64,
+    pub last_hash: u32,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CursorDedupResult {
+    pub packet: Option<Vec<u8>>,
+    pub hash: u32,
+    pub changed: bool,
+}
+
+@overflow(wrap)
+pub fn hash_cursor_rgba(rgba: [u8]) -> u32 {
+    let h: u32 = CURSOR_FNV_OFFSET_32
+    for b in rgba {
+        h = h ^ b.to_u32()
+        h = h * CURSOR_FNV_PRIME_32
+    }
+    h
+}
+
+pub fn unpremultiply_argb_to_rgba(argb: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(argb.len() * 4)
+    for px in argb {
+        let a: i32 = ((px >> 24) & 0xff).to_i32()
+        let r: i32 = ((px >> 16) & 0xff).to_i32()
+        let g: i32 = ((px >> 8) & 0xff).to_i32()
+        let b: i32 = (px & 0xff).to_i32()
+        if (a == 0) {
+            r = 0
+            g = 0
+            b = 0
+        } else if (a < 255) {
+            let rr: i32 = (r * 255 + (a / 2)) / a
+            let gg: i32 = (g * 255 + (a / 2)) / a
+            let bb: i32 = (b * 255 + (a / 2)) / a
+            r = if (rr > 255) { 255 } else { rr }
+            g = if (gg > 255) { 255 } else { gg }
+            b = if (bb > 255) { 255 } else { bb }
+        }
+        out.push(r.to_u8())
+        out.push(g.to_u8())
+        out.push(b.to_u8())
+        out.push(a.to_u8())
+    }
+    out
+}
+
+fn validate_cursor_geometry(hot_x: u16, hot_y: u16, width: u16, height: u16, rgba_len: u64) fails { CaptureLinuxError } {
+    if (width == 0 || height == 0 || width > CURSOR_MAX_DIM || height > CURSOR_MAX_DIM) {
+        fail .InvalidArgument { detail: "v8-cursor: invalid cursor dimensions" }
+    }
+    if (hot_x >= width || hot_y >= height) {
+        fail .InvalidArgument { detail: "v8-cursor: hotspot out of bounds" }
+    }
+    let want_len: u64 = width.to_u64() * height.to_u64() * 4
+    if (rgba_len != want_len) {
+        fail .InvalidArgument { detail: "v8-cursor: RGBA payload size mismatch" }
+    }
+}
+
+pub fn encode_cursor_frame(frame: CursorFrame) -> Vec<u8> fails { CaptureLinuxError } {
+    validate_cursor_geometry(frame.hot_x, frame.hot_y, frame.width, frame.height, frame.rgba.len())?
+    let hash: u32 = if (frame.hash == 0) { hash_cursor_rgba(frame.rgba) } else { frame.hash }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CURSOR_WIRE_HEADER_LEN + frame.rgba.len())
+    b.push_byte(WIRE_MAGIC_CURSOR)
+    b.push_u16_le(frame.hot_x)
+    b.push_u16_le(frame.hot_y)
+    b.push_u16_le(frame.width)
+    b.push_u16_le(frame.height)
+    b.push_u32_le(hash)
+    b.push_bytes(frame.rgba)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_cursor_frame(pkt: [u8]) -> CursorFrame fails { CaptureLinuxError } {
+    if (pkt.len() < CURSOR_WIRE_HEADER_LEN) {
+        fail .InvalidArgument { detail: "v8-cursor: truncated 0x09 packet" }
+    }
+    if (pkt[0] != WIRE_MAGIC_CURSOR) {
+        fail .InvalidArgument { detail: "v8-cursor: unexpected magic byte" }
+    }
+    let hot_x: u16 = pkt[1].to_u16() | (pkt[2].to_u16() << 8)
+    let hot_y: u16 = pkt[3].to_u16() | (pkt[4].to_u16() << 8)
+    let width: u16 = pkt[5].to_u16() | (pkt[6].to_u16() << 8)
+    let height: u16 = pkt[7].to_u16() | (pkt[8].to_u16() << 8)
+    let hash: u32 = pkt[9].to_u32() |
+        (pkt[10].to_u32() << 8) |
+        (pkt[11].to_u32() << 16) |
+        (pkt[12].to_u32() << 24)
+    let rgba: Vec<u8> = pkt[CURSOR_WIRE_HEADER_LEN..pkt.len()].to_vec()
+    validate_cursor_geometry(hot_x, hot_y, width, height, rgba.len())?
+    CursorFrame {
+        hot_x: hot_x,
+        hot_y: hot_y,
+        width: width,
+        height: height,
+        hash: hash,
+        rgba: rgba,
+    }
+}
+
+pub struct CursorDeduplicator {
+    priv has_last: bool,
+    priv last_hash: u32,
+    priv last_w: u16,
+    priv last_h: u16,
+    priv last_hot_x: u16,
+    priv last_hot_y: u16,
+    priv last_pkt: Vec<u8>,
+    priv sent: u64,
+    priv deduped: u64,
+}
+
+pub fn new_cursor_deduplicator() -> CursorDeduplicator {
+    CursorDeduplicator {
+        has_last: false,
+        last_hash: 0,
+        last_w: 0,
+        last_h: 0,
+        last_hot_x: 0,
+        last_hot_y: 0,
+        last_pkt: Vec.new(),
+        sent: 0,
+        deduped: 0,
+    }
+}
+
+pub fn CursorDeduplicator.encode_if_changed(
+    mut d: CursorDeduplicator,
+    hot_x: u16,
+    hot_y: u16,
+    width: u16,
+    height: u16,
+    rgba: [u8],
+) -> CursorDedupResult fails { CaptureLinuxError } {
+    validate_cursor_geometry(hot_x, hot_y, width, height, rgba.len())?
+    let hash: u32 = hash_cursor_rgba(rgba)
+    if (d.has_last &&
+        d.last_hash == hash &&
+        d.last_w == width &&
+        d.last_h == height &&
+        d.last_hot_x == hot_x &&
+        d.last_hot_y == hot_y) {
+        d.deduped += 1
+        return CursorDedupResult { packet: .None, hash: hash, changed: false }
+    }
+    let pkt: Vec<u8> = encode_cursor_frame(CursorFrame {
+        hot_x: hot_x,
+        hot_y: hot_y,
+        width: width,
+        height: height,
+        hash: hash,
+        rgba: rgba.to_vec(),
+    })?
+    d.has_last = true
+    d.last_hash = hash
+    d.last_w = width
+    d.last_h = height
+    d.last_hot_x = hot_x
+    d.last_hot_y = hot_y
+    d.last_pkt = pkt.clone()
+    d.sent += 1
+    CursorDedupResult { packet: .Some(pkt), hash: hash, changed: true }
+}
+
+pub fn CursorDeduplicator.record_serial_dedup(mut d: CursorDeduplicator) {
+    d.deduped += 1
+}
+
+pub fn CursorDeduplicator.last_packet(d: CursorDeduplicator) -> Option<Vec<u8>> {
+    if (d.last_pkt.is_empty()) { .None } else { .Some(d.last_pkt.clone()) }
+}
+
+pub fn CursorDeduplicator.stats(d: CursorDeduplicator) -> CursorDedupStats {
+    CursorDedupStats {
+        sent: d.sent,
+        deduped: d.deduped,
+        last_hash: d.last_hash,
+    }
+}
+
+pub fn CursorDeduplicator.reset(mut d: CursorDeduplicator) {
+    d.has_last = false
+    d.last_hash = 0
+    d.last_w = 0
+    d.last_h = 0
+    d.last_hot_x = 0
+    d.last_hot_y = 0
+    d.last_pkt.clear()
+}
+
+pub linear struct CursorPlane {
+    priv ctx: Option<CursorCtxHandle>,
+    priv dedup: CursorDeduplicator,
+    priv rgba_buf: Vec<u8>,
+    priv hide_remote: bool,
+}
+
+pub fn open_cursor_plane(display: str, hide_remote: bool) -> CursorPlane needs { LinuxNative } {
+    let ctx: Option<CursorCtxHandle> = provide { std.mem.Arena } {
+        let c_disp: std.ffi.CStr = std.ffi.CStr.from_str(display) catch {
+            std.Malformed { .. } => return CursorPlane {
+                ctx: .None,
+                dedup: new_cursor_deduplicator(),
+                rgba_buf: Vec.filled(CURSOR_MAX_DIM.to_u64() * CURSOR_MAX_DIM.to_u64() * 4, 0),
+                hide_remote: hide_remote,
+            }
+        }
+        LinuxNative.cursor_open(c_disp, if (hide_remote) { 1 } else { 0 })
+    }
+    CursorPlane {
+        ctx: ctx,
+        dedup: new_cursor_deduplicator(),
+        rgba_buf: Vec.filled(CURSOR_MAX_DIM.to_u64() * CURSOR_MAX_DIM.to_u64() * 4, 0),
+        hide_remote: hide_remote,
+    }
+}
+
+pub fn CursorPlane.available(p: CursorPlane) -> bool needs { LinuxNative } {
+    let .Some(ctx) = p.ctx else { return false }
+    LinuxNative.cursor_available(ctx) != 0
+}
+
+pub fn CursorPlane.is_hidden(p: CursorPlane) -> bool needs { LinuxNative } {
+    let .Some(ctx) = p.ctx else { return false }
+    LinuxNative.cursor_is_hidden(ctx) != 0
+}
+
+pub fn CursorPlane.set_hidden(mut p: CursorPlane, hide: bool) needs { LinuxNative } {
+    p.hide_remote = hide
+    let .Some(ctx) = p.ctx else { return }
+    let _rc: i32 = LinuxNative.cursor_set_hidden(ctx, if (hide) { 1 } else { 0 })
+}
+
+pub fn CursorPlane.poll(mut p: CursorPlane) -> Option<Vec<u8>> needs { LinuxNative } fails { CaptureLinuxError } {
+    let .Some(ctx) = p.ctx else { return .None }
+    if (LinuxNative.cursor_available(ctx) == 0) {
+        return .None
+    }
+    let hx: u16 = 0
+    let hy: u16 = 0
+    let w: u16 = 0
+    let h: u16 = 0
+    let unchanged: i32 = 0
+    let max_rgba: i32 = p.rgba_buf.len().to_i32()
+    let n: i32 = LinuxNative.cursor_grab(
+        ctx,
+        mut hx,
+        mut hy,
+        mut w,
+        mut h,
+        mut p.rgba_buf.items.slice_mut(0, p.rgba_buf.len()),
+        max_rgba,
+        mut unchanged,
+    )
+    if (unchanged != 0) {
+        p.dedup.record_serial_dedup()
+        return .None
+    }
+    if (n <= 0) {
+        return .None
+    }
+    let res: CursorDedupResult = p.dedup.encode_if_changed(hx, hy, w, h, p.rgba_buf[0..n.to_u64()])?
+    res.packet
+}
+
+pub fn CursorPlane.last_packet(p: CursorPlane) -> Option<Vec<u8>> {
+    p.dedup.last_packet()
+}
+
+pub fn CursorPlane.dedup_stats(p: CursorPlane) -> CursorDedupStats {
+    p.dedup.stats()
+}
+
+pub fn CursorPlane.close(move p: CursorPlane) needs { LinuxNative } {
+    let CursorPlane { ctx, .. } = move p
+    if ctx is .Some(c) {
+        LinuxNative.cursor_close(c)
+    }
+}

@@ -1,0 +1,1066 @@
+namespace rhage_capture_linux;
+
+pub const WIRE_MAGIC_V8: u8 = 0x06
+pub const WIRE_HEADER_LEN_V8: u64 = 32
+
+pub const FLAG_V8_IS_KEY: u8 = 0x01
+pub const FLAG_V8_IS_PAINTOVER: u8 = 0x02
+pub const FLAG_V8_IS_444: u8 = 0x04
+pub const FLAG_V8_IS_HEVC: u8 = 0x08
+
+pub const CODEC_HIGH_444: str = "avc1.F40028"
+pub const PROFILE_HIGH_444: str = "high444"
+pub const CODEC_HIGH_420: str = "avc1.640028"
+pub const PROFILE_HIGH_420: str = "high"
+pub const CHROMA_444: str = "444"
+pub const CHROMA_420: str = "420"
+
+pub const DEFAULT_BASE_CRF: f32 = 18.0
+pub const DEFAULT_MAX_KBPS: i32 = 8000
+pub const DEFAULT_PRESET: str = "pulse-fast"
+pub const MOTION_CRF_BOOST: f32 = 5.0
+pub const DIRTY_LOW_THRESHOLD_PCT: f32 = 35.0
+pub const DIRTY_HIGH_THRESHOLD_PCT: f32 = 50.0
+pub const PAINTOVER_CRF: f32 = 10.0
+pub const PAINTOVER_MIN_LAST_CRF: f32 = 12.0
+pub const PAINTOVER_DELAY_MS: u64 = 180
+
+pub const MAX_DIRTY_RECTS: u64 = 16
+pub const MERGE_GAP_PX: i32 = 16
+
+pub const MIN_RESIZE_WIDTH: i32 = 320
+pub const MAX_RESIZE_WIDTH: i32 = 3840
+pub const MIN_RESIZE_HEIGHT: i32 = 240
+pub const MAX_RESIZE_HEIGHT: i32 = 2160
+pub const MIN_BITRATE_KBPS: i32 = 500
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Dimensions {
+    pub width: i32,
+    pub height: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct AdaptiveCrf {
+    pub crf: f32,
+    pub use_roi: bool,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct V8FrameHeader {
+    pub magic: u8,
+    pub flags: u8,
+    pub width: u16,
+    pub height: u16,
+    pub epoch: u32,
+    pub frame_id: u32,
+    pub server_pts_us: u64,
+    pub grab_conv_us: u32,
+    pub enc_us: u32,
+    pub crf_q4: u16,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CaptureBackendInfo {
+    pub name: str,
+    pub available: bool,
+    pub zero_copy: bool,
+    pub detail: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EncoderBackendInfo {
+    pub name: str,
+    pub available: bool,
+    pub hardware: bool,
+    pub zero_copy_dmabuf: bool,
+    pub supports_h264: bool,
+    pub supports_h264_444: bool,
+    pub supports_hevc: bool,
+    pub supports_hevc_444: bool,
+    pub device_path: str,
+    pub library_path: str,
+    pub detail: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DrmRenderNodeInfo {
+    pub path: str,
+    pub name: str,
+    pub node_index: i32,
+    pub driver: str,
+    pub vendor_id: str,
+    pub device_id: str,
+    pub vendor: str,
+    pub readable: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct GpuCapabilities {
+    pub is_linux: bool,
+    pub session_type: str,
+    pub capture_backends: Vec<CaptureBackendInfo>,
+    pub encoder_backends: Vec<EncoderBackendInfo>,
+    pub drm_render_nodes: Vec<DrmRenderNodeInfo>,
+    pub preferred_capture: str,
+    pub preferred_encoder: str,
+    pub recommended_codec: str,
+    pub recommended_chroma: str,
+    pub zero_copy_ready: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LinuxBackendSelection {
+    pub requested_encoder: str,
+    pub requested_capture: str,
+    pub encoder: str,
+    pub capture: str,
+    pub codec: str,
+    pub chroma: str,
+    pub zero_copy: bool,
+    pub hardware: bool,
+    pub fallback: bool,
+    pub fallback_reason: str,
+    pub drm_render_node: str,
+}
+
+pub struct V8EngineConfig {
+    pub display: str,
+    pub width: i32,
+    pub height: i32,
+    pub fps: i32,
+    pub preset: str,
+    pub base_crf: f32,
+    pub max_kbps: i32,
+    pub intra_refresh: bool,
+    pub chroma_444: bool,
+}
+
+pub struct DamageBatch {
+    pub rects: Vec<V8Rect>,
+    pub dirty_pct: f32,
+}
+
+pub struct EncodedFrame {
+    pub annex_b: Vec<u8>,
+    pub is_keyframe: bool,
+    pub grab_us: u32,
+    pub convert_us: u32,
+    pub encode_us: u32,
+    pub effective_crf: f32,
+    pub dirty_pct: f32,
+    pub dirty_rects: i32,
+    pub changed_rect: V8Rect,
+    pub changed_pct: f32,
+    pub has_changed_rect: bool,
+}
+
+pub fn clamp_resize_dimensions(w: i32, h: i32) -> Dimensions {
+    let cw: i32 = w
+    if (cw < MIN_RESIZE_WIDTH) {
+        cw = MIN_RESIZE_WIDTH
+    } else if (cw > MAX_RESIZE_WIDTH) {
+        cw = MAX_RESIZE_WIDTH
+    }
+    let ch: i32 = h
+    if (ch < MIN_RESIZE_HEIGHT) {
+        ch = MIN_RESIZE_HEIGHT
+    } else if (ch > MAX_RESIZE_HEIGHT) {
+        ch = MAX_RESIZE_HEIGHT
+    }
+    Dimensions {
+        width: cw & -2,
+        height: ch & -2,
+    }
+}
+
+pub fn build_v8_flags(is_key: bool, is_paintover: bool, is_444: bool, is_hevc: bool) -> u8 {
+    let flags: u8 = 0
+    if (is_key) {
+        flags = flags | FLAG_V8_IS_KEY
+    }
+    if (is_paintover) {
+        flags = flags | FLAG_V8_IS_PAINTOVER
+    }
+    if (is_444) {
+        flags = flags | FLAG_V8_IS_444
+    }
+    if (is_hevc) {
+        flags = flags | FLAG_V8_IS_HEVC
+    }
+    flags
+}
+
+pub fn encode_crf_q4(crf: f32) -> u16 {
+    let v: f64 = crf.to_f64()
+    if (v <= 0.0 || std.f64.is_nan(v) || std.f64.is_infinite(v)) {
+        return 0
+    }
+    let scaled: f64 = v * 16.0 + 0.5
+    if (scaled < 0.0) {
+        return 0
+    }
+    if (scaled >= 65535.0) {
+        return 65535
+    }
+    scaled.to_u16()
+}
+
+pub fn decode_crf_q4(q4: u16) -> f32 {
+    q4.to_f32() / 16.0
+}
+
+pub fn compute_adaptive_crf(base_crf: f32, dirty_pct: f32, flow_delta: f32) -> AdaptiveCrf {
+    let base: f32 = if (base_crf <= 0.0) { DEFAULT_BASE_CRF } else { base_crf }
+    let delta: f32 = if (flow_delta < 0.0) { 0.0 } else { flow_delta }
+    let crf: f32 = base + delta
+    let use_roi: bool = false
+    if (dirty_pct < DIRTY_LOW_THRESHOLD_PCT) {
+        crf = base + delta
+        use_roi = true
+    } else if (dirty_pct >= DIRTY_HIGH_THRESHOLD_PCT) {
+        crf = base + MOTION_CRF_BOOST + delta
+        use_roi = false
+    } else {
+        let t: f32 = (dirty_pct - DIRTY_LOW_THRESHOLD_PCT) / (DIRTY_HIGH_THRESHOLD_PCT - DIRTY_LOW_THRESHOLD_PCT)
+        crf = base + MOTION_CRF_BOOST * t + delta
+        use_roi = false
+    }
+    if (crf < 1.0) {
+        crf = 1.0
+    } else if (crf > 51.0) {
+        crf = 51.0
+    }
+    AdaptiveCrf { crf: crf, use_roi: use_roi }
+}
+
+pub fn compute_flow_bitrate_kbps(max_kbps: i32, flow_delta: f32) -> i32 {
+    let cap_kbps: i32 = if (max_kbps <= 0) { DEFAULT_MAX_KBPS } else { max_kbps }
+    if (flow_delta <= 0.0) {
+        return cap_kbps
+    }
+    let scale: f64 = 1.0 - flow_delta.to_f64() / 18.0
+    if (scale < 0.25) {
+        scale = 0.25
+    }
+    let target: i32 = (cap_kbps.to_f64() * scale).to_i32()
+    if (target < MIN_BITRATE_KBPS) {
+        target = MIN_BITRATE_KBPS
+    }
+    if (target > cap_kbps) {
+        target = cap_kbps
+    }
+    target
+}
+
+pub fn encode_v8_header(hdr: V8FrameHeader) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WIRE_HEADER_LEN_V8)
+    b.push_byte(WIRE_MAGIC_V8)
+    b.push_byte(hdr.flags)
+    b.push_u16_le(hdr.width)
+    b.push_u16_le(hdr.height)
+    b.push_u32_le(hdr.epoch)
+    b.push_u32_le(hdr.frame_id)
+    b.push_u64_le(hdr.server_pts_us)
+    b.push_u32_le(hdr.grab_conv_us)
+    b.push_u32_le(hdr.enc_us)
+    b.push_u16_le(hdr.crf_q4)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_v8_frame(hdr: V8FrameHeader, annex_b: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WIRE_HEADER_LEN_V8 + annex_b.len())
+    b.push_byte(WIRE_MAGIC_V8)
+    b.push_byte(hdr.flags)
+    b.push_u16_le(hdr.width)
+    b.push_u16_le(hdr.height)
+    b.push_u32_le(hdr.epoch)
+    b.push_u32_le(hdr.frame_id)
+    b.push_u64_le(hdr.server_pts_us)
+    b.push_u32_le(hdr.grab_conv_us)
+    b.push_u32_le(hdr.enc_us)
+    b.push_u16_le(hdr.crf_q4)
+    b.push_bytes(annex_b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() |
+    (buf[off + 1].to_u32() << 8) |
+    (buf[off + 2].to_u32() << 16) |
+    (buf[off + 3].to_u32() << 24)
+}
+
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    read_u32_le(buf, off).to_u64() | (read_u32_le(buf, off + 4).to_u64() << 32)
+}
+
+pub fn decode_v8_header(pkt: [u8]) -> V8FrameHeader fails { CaptureLinuxError } {
+    if (pkt.len() < WIRE_HEADER_LEN_V8) {
+        fail .InvalidArgument { detail: "v8: truncated 0x06 packet" }
+    }
+    if (pkt[0] != WIRE_MAGIC_V8) {
+        fail .InvalidArgument { detail: "v8: unexpected magic byte" }
+    }
+    V8FrameHeader {
+        magic: pkt[0],
+        flags: pkt[1],
+        width: read_u16_le(pkt, 2),
+        height: read_u16_le(pkt, 4),
+        epoch: read_u32_le(pkt, 6),
+        frame_id: read_u32_le(pkt, 10),
+        server_pts_us: read_u64_le(pkt, 14),
+        grab_conv_us: read_u32_le(pkt, 22),
+        enc_us: read_u32_le(pkt, 26),
+        crf_q4: read_u16_le(pkt, 30),
+    }
+}
+
+pub fn drm_vendor_name(vendor_id: str) -> str {
+    let lower: str = std.text.ascii_lower_str(vendor_id.trim())
+    match (lower) {
+        "0x8086" => "Intel",
+        "0x1002" => "AMD",
+        "0x10de" => "NVIDIA",
+        "0x1af4" => "VirtIO",
+        "0x1414" => "Microsoft",
+        "" => "unknown",
+        _ => vendor_id.clone(),
+    }
+}
+
+pub fn detect_linux_session_type(xdg_session: str, wayland_display: str, x11_display: str) -> str {
+    let st: str = std.text.ascii_lower_str(xdg_session.trim())
+    if (!st.is_empty()) {
+        return st
+    }
+    if (!wayland_display.trim().is_empty()) {
+        return "wayland"
+    }
+    if (!x11_display.trim().is_empty()) {
+        return "x11"
+    }
+    "headless"
+}
+
+fn non_empty_or(s: str, fallback: str) -> str {
+    if (s.trim().is_empty()) { fallback.clone() } else { s.clone() }
+}
+
+fn read_trimmed_file_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    raw.trim()
+}
+
+pub fn discover_drm_render_nodes(dev_dri_dir: str, sys_class_drm: str) -> Vec<DrmRenderNodeInfo> needs { std.sys.Fs } {
+    let nodes: Vec<DrmRenderNodeInfo> = Vec.new()
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dev_dri_dir) catch {
+        std.sys.IoError { .. } => return nodes
+    }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if (!name.starts_with("renderD")) {
+            continue
+        }
+        let idx_str: str = name[7..name.len()]
+        let idx_i64: i64 = std.num.parse_i64(idx_str) catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        let path: str = "$dev_dri_dir/$name"
+        let vendor_id: str = read_trimmed_file_or_empty("$sys_class_drm/$name/device/vendor")
+        let device_id: str = read_trimmed_file_or_empty("$sys_class_drm/$name/device/device")
+        let driver: str = read_trimmed_file_or_empty("$sys_class_drm/$name/device/uevent")
+        let readable: bool = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => false
+        }
+        nodes.push(DrmRenderNodeInfo {
+            path: path,
+            name: name,
+            node_index: idx_i64.to_i32(),
+            driver: driver,
+            vendor_id: vendor_id.clone(),
+            device_id: device_id,
+            vendor: drm_vendor_name(vendor_id),
+            readable: readable,
+        })
+    }
+    nodes
+}
+
+fn dlopen_ok(soname: str, symbol: str) -> bool needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let c_lib: std.ffi.CStr = std.ffi.CStr.from_str(soname) catch {
+            std.Malformed { .. } => return false
+        }
+        let c_sym: std.ffi.CStr = std.ffi.CStr.from_str(symbol) catch {
+            std.Malformed { .. } => return false
+        }
+        LinuxNative.dlopen_probe(c_lib, c_sym) != 0
+    }
+}
+
+fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn env_var_or_empty(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+fn find_encoder_info(caps: GpuCapabilities, name: str) -> Option<EncoderBackendInfo> {
+    for enc in caps.encoder_backends {
+        if (enc.name == name) {
+            return .Some(enc.clone())
+        }
+    }
+    .None
+}
+
+fn find_capture_info(caps: GpuCapabilities, name: str) -> Option<CaptureBackendInfo> {
+    for cap in caps.capture_backends {
+        if (cap.name == name) {
+            return .Some(cap.clone())
+        }
+    }
+    .None
+}
+
+fn clone_encoder_info(enc: EncoderBackendInfo) -> EncoderBackendInfo {
+    EncoderBackendInfo {
+        name: enc.name.clone(),
+        available: enc.available,
+        hardware: enc.hardware,
+        zero_copy_dmabuf: enc.zero_copy_dmabuf,
+        supports_h264: enc.supports_h264,
+        supports_h264_444: enc.supports_h264_444,
+        supports_hevc: enc.supports_hevc,
+        supports_hevc_444: enc.supports_hevc_444,
+        device_path: enc.device_path.clone(),
+        library_path: enc.library_path.clone(),
+        detail: enc.detail.clone(),
+    }
+}
+
+fn pick_hw_codec_chroma(enc: EncoderBackendInfo) -> (str, str) {
+    if (enc.supports_hevc_444) {
+        return ("hevc", CHROMA_444)
+    }
+    if (enc.supports_h264_444) {
+        return ("h264", CHROMA_444)
+    }
+    if (enc.supports_hevc) {
+        return ("hevc", CHROMA_420)
+    }
+    ("h264", CHROMA_420)
+}
+
+fn normalize_encoder_flag(raw: str) -> (str, bool) {
+    let key: str = std.text.ascii_lower_str(raw.trim())
+    match (key) {
+        "" | "auto" => ("auto", true),
+        "nvenc" | "nvidia" => ("nvenc", true),
+        "vaapi" | "va-api" => ("vaapi", true),
+        "x264" | "libx264" | "libx264-444" | "software" | "cpu" => ("x264", true),
+        _ => (key, false),
+    }
+}
+
+fn normalize_capture_flag(raw: str) -> (str, bool) {
+    let key: str = std.text.ascii_lower_str(raw.trim())
+    match (key) {
+        "" | "auto" => ("auto", true),
+        "pipewire" | "pipewire-dmabuf" | "pw" | "wayland" => ("pipewire", true),
+        "x11" | "x11-shm" | "xshm" => ("x11", true),
+        _ => (key, false),
+    }
+}
+
+pub fn probe_linux_gpu() -> GpuCapabilities needs { LinuxNative, std.sys.Fs, std.sys.Env } {
+    let is_linux: bool = LinuxNative.platform_is_linux() != 0
+    let xdg_session: str = env_var_or_empty("XDG_SESSION_TYPE")
+    let wayland_disp: str = env_var_or_empty("WAYLAND_DISPLAY")
+    let x11_disp: str = env_var_or_empty("DISPLAY")
+    let runtime_dir: str = env_var_or_empty("XDG_RUNTIME_DIR")
+    let dbus_addr: str = env_var_or_empty("DBUS_SESSION_BUS_ADDRESS")
+    let session_type: str = detect_linux_session_type(xdg_session, wayland_disp, x11_disp)
+
+    let drm_nodes: Vec<DrmRenderNodeInfo> = if (is_linux) {
+        discover_drm_render_nodes("/dev/dri", "/sys/class/drm")
+    } else {
+        Vec.new()
+    }
+
+    let pw_socket: str = ""
+    if (is_linux && !runtime_dir.trim().is_empty()) {
+        let candidate: str = "$runtime_dir/pipewire-0"
+        if (path_exists_quiet(candidate)) {
+            pw_socket = candidate
+        }
+    }
+    let pw_lib_ok: bool = if (is_linux) { dlopen_ok("libpipewire-0.3.so.0", "pw_init") } else { false }
+    let pw_avail: bool = is_linux && pw_lib_ok && !pw_socket.is_empty() && (!wayland_disp.trim().is_empty() || !dbus_addr.trim().is_empty())
+
+    let x11_lib_ok: bool = if (is_linux) { dlopen_ok("libX11.so.6", "XOpenDisplay") } else { false }
+    let xext_lib_ok: bool = if (is_linux) { dlopen_ok("libXext.so.6", "XShmQueryExtension") } else { false }
+    let x11_avail: bool = is_linux && !x11_disp.trim().is_empty() && x11_lib_ok && xext_lib_ok
+
+    let cap_backends: Vec<CaptureBackendInfo> = Vec.new()
+    cap_backends.push(CaptureBackendInfo {
+        name: "pipewire-dmabuf",
+        available: pw_avail,
+        zero_copy: true,
+        detail: "libpipewire=$pw_lib_ok socket=${non_empty_or(pw_socket, "missing")} wayland=${non_empty_or(wayland_disp, "unset")}",
+    })
+    cap_backends.push(CaptureBackendInfo {
+        name: "x11-shm",
+        available: x11_avail,
+        zero_copy: false,
+        detail: "DISPLAY=${non_empty_or(x11_disp, "unset")} libX11=$x11_lib_ok libXext=$xext_lib_ok",
+    })
+
+    let nv_dev: str = ""
+    if (is_linux) {
+        if (path_exists_quiet("/dev/nvidia0")) {
+            nv_dev = "/dev/nvidia0"
+        } else if (path_exists_quiet("/dev/nvidiactl")) {
+            nv_dev = "/dev/nvidiactl"
+        }
+    }
+    let nv_lib_ok: bool = if (is_linux) { dlopen_ok("libnvidia-encode.so.1", "NvEncodeAPICreateInstance") } else { false }
+    let cuda_ok: bool = if (is_linux) { dlopen_ok("libcuda.so.1", "cuInit") } else { false }
+    let nv_avail: bool = is_linux && !nv_dev.is_empty() && nv_lib_ok
+
+    let va_lib_ok: bool = if (is_linux) { dlopen_ok("libva.so.2", "vaInitialize") } else { false }
+    let va_drm_ok: bool = if (is_linux) { dlopen_ok("libva-drm.so.2", "vaGetDisplayDRM") } else { false }
+    let best_node: str = ""
+    let best_driver: str = ""
+    for node in drm_nodes {
+        if (node.readable && best_node.is_empty()) {
+            best_node = node.path.clone()
+            best_driver = node.driver.clone()
+        }
+    }
+    let va_avail: bool = is_linux && !best_node.is_empty() && va_lib_ok && va_drm_ok
+    let va_hevc_444: bool = va_avail && (best_driver.contains("i915") || best_driver.contains("xe"))
+
+    let enc_backends: Vec<EncoderBackendInfo> = Vec.new()
+    enc_backends.push(EncoderBackendInfo {
+        name: "nvenc",
+        available: nv_avail,
+        hardware: true,
+        zero_copy_dmabuf: nv_avail && cuda_ok,
+        supports_h264: nv_avail,
+        supports_h264_444: nv_avail,
+        supports_hevc: nv_avail,
+        supports_hevc_444: nv_avail,
+        device_path: nv_dev.clone(),
+        library_path: "libnvidia-encode.so.1",
+        detail: "device=${non_empty_or(nv_dev, "missing")} libnvidia-encode=$nv_lib_ok libcuda=$cuda_ok",
+    })
+    enc_backends.push(EncoderBackendInfo {
+        name: "vaapi",
+        available: va_avail,
+        hardware: true,
+        zero_copy_dmabuf: va_avail,
+        supports_h264: va_avail,
+        supports_h264_444: false,
+        supports_hevc: va_avail,
+        supports_hevc_444: va_hevc_444,
+        device_path: best_node.clone(),
+        library_path: "libva.so.2",
+        detail: "node=${non_empty_or(best_node, "none")} libva=$va_lib_ok libva-drm=$va_drm_ok",
+    })
+    enc_backends.push(EncoderBackendInfo {
+        name: "libx264-444",
+        available: is_linux,
+        hardware: false,
+        zero_copy_dmabuf: false,
+        supports_h264: is_linux,
+        supports_h264_444: is_linux,
+        supports_hevc: false,
+        supports_hevc_444: false,
+        device_path: "",
+        library_path: "libx264",
+        detail: "software CPU fallback (High 4:4:4 Predictive)",
+    })
+
+    let pref_cap: str = if (pw_avail) { "pipewire-dmabuf" } else { "x11-shm" }
+    let pref_enc: str = "libx264-444"
+    let rec_codec: str = "h264"
+    let rec_chroma: str = CHROMA_444
+    let zc_ready: bool = false
+    if (nv_avail) {
+        pref_enc = "nvenc"
+        rec_codec = "hevc"
+        rec_chroma = CHROMA_444
+        zc_ready = pw_avail && cuda_ok
+    } else if (va_avail) {
+        pref_enc = "vaapi"
+        if (va_hevc_444) {
+            rec_codec = "hevc"
+            rec_chroma = CHROMA_444
+        } else {
+            rec_codec = "hevc"
+            rec_chroma = CHROMA_420
+        }
+        zc_ready = pw_avail
+    }
+
+    GpuCapabilities {
+        is_linux: is_linux,
+        session_type: session_type,
+        capture_backends: cap_backends,
+        encoder_backends: enc_backends,
+        drm_render_nodes: drm_nodes,
+        preferred_capture: pref_cap,
+        preferred_encoder: pref_enc,
+        recommended_codec: rec_codec,
+        recommended_chroma: rec_chroma,
+        zero_copy_ready: zc_ready,
+    }
+}
+
+pub fn select_linux_backend_from_caps(
+    caps: GpuCapabilities,
+    enc_flag: str,
+    cap_flag: str,
+) -> LinuxBackendSelection {
+    let (enc_req, enc_valid) = normalize_encoder_flag(enc_flag)
+    let (cap_req, cap_valid) = normalize_capture_flag(cap_flag)
+
+    let nv_opt: Option<EncoderBackendInfo> = find_encoder_info(caps, "nvenc")
+    let va_opt: Option<EncoderBackendInfo> = find_encoder_info(caps, "vaapi")
+    let pw_opt: Option<CaptureBackendInfo> = find_capture_info(caps, "pipewire-dmabuf")
+
+    let nv_avail: bool = match (nv_opt) {
+        .Some(v) => v.available,
+        .None => false,
+    }
+    let va_avail: bool = match (va_opt) {
+        .Some(v) => v.available,
+        .None => false,
+    }
+    let pw_avail: bool = match (pw_opt) {
+        .Some(v) => v.available,
+        .None => false,
+    }
+
+    let chosen_enc: str = "x264"
+    let chosen_cap: str = "x11"
+    let chosen_codec: str = "h264"
+    let chosen_chroma: str = CHROMA_444
+    let hardware: bool = false
+    let fallback: bool = false
+    let chosen_zc_dmabuf: bool = false
+    let drm_node: str = ""
+    let reasons: Vec<str> = Vec.new()
+
+    if (!enc_valid) {
+        fallback = true
+        reasons.push("unknown encoder '$enc_flag'; falling back to libx264 High 4:4:4 (pulse-fast)")
+    } else if (enc_req == "x264") {
+        chosen_enc = "x264"
+    } else if (enc_req == "nvenc") {
+        if (nv_avail) {
+            if nv_opt is .Some(info) {
+                let (c, ch) = pick_hw_codec_chroma(clone_encoder_info(info))
+                chosen_enc = "nvenc"
+                hardware = true
+                chosen_codec = c
+                chosen_chroma = ch
+                chosen_zc_dmabuf = info.zero_copy_dmabuf
+            }
+        } else {
+            fallback = true
+            reasons.push("nvenc unavailable; falling back to libx264 High 4:4:4 (pulse-fast)")
+        }
+    } else if (enc_req == "vaapi") {
+        if (va_avail) {
+            if va_opt is .Some(info) {
+                let (c, ch) = pick_hw_codec_chroma(clone_encoder_info(info))
+                chosen_enc = "vaapi"
+                hardware = true
+                drm_node = info.device_path.clone()
+                chosen_codec = c
+                chosen_chroma = ch
+                chosen_zc_dmabuf = info.zero_copy_dmabuf
+            }
+        } else {
+            fallback = true
+            reasons.push("vaapi unavailable; falling back to libx264 High 4:4:4 (pulse-fast)")
+        }
+    } else {
+        if (nv_avail) {
+            if nv_opt is .Some(info) {
+                let (c, ch) = pick_hw_codec_chroma(clone_encoder_info(info))
+                chosen_enc = "nvenc"
+                hardware = true
+                chosen_codec = c
+                chosen_chroma = ch
+                chosen_zc_dmabuf = info.zero_copy_dmabuf
+            }
+        } else if (va_avail) {
+            if va_opt is .Some(info) {
+                let (c, ch) = pick_hw_codec_chroma(clone_encoder_info(info))
+                chosen_enc = "vaapi"
+                hardware = true
+                drm_node = info.device_path.clone()
+                chosen_codec = c
+                chosen_chroma = ch
+                chosen_zc_dmabuf = info.zero_copy_dmabuf
+            }
+        } else {
+            fallback = true
+            reasons.push("no Linux GPU encoder available; falling back to libx264 High 4:4:4 (pulse-fast)")
+        }
+    }
+
+    if (!cap_valid) {
+        chosen_cap = "x11"
+        fallback = true
+        reasons.push("unknown capture '$cap_flag'; falling back to x11")
+    } else if (cap_req == "x11") {
+        chosen_cap = "x11"
+    } else if (cap_req == "pipewire") {
+        if (pw_avail) {
+            chosen_cap = "pipewire"
+        } else {
+            chosen_cap = "x11"
+            fallback = true
+            reasons.push("pipewire-dmabuf unavailable; falling back to x11")
+        }
+    } else {
+        chosen_cap = if (pw_avail) { "pipewire" } else { "x11" }
+    }
+
+    let is_zero_copy: bool = chosen_cap == "pipewire" && hardware && chosen_zc_dmabuf
+    LinuxBackendSelection {
+        requested_encoder: enc_req,
+        requested_capture: cap_req,
+        encoder: chosen_enc,
+        capture: chosen_cap,
+        codec: chosen_codec,
+        chroma: chosen_chroma,
+        zero_copy: is_zero_copy,
+        hardware: hardware,
+        fallback: fallback,
+        fallback_reason: std.text.join(reasons, "; "),
+        drm_render_node: drm_node,
+    }
+}
+
+pub fn select_linux_backend(enc_flag: str, cap_flag: str) -> LinuxBackendSelection needs { LinuxNative, std.sys.Fs, std.sys.Env } {
+    select_linux_backend_from_caps(probe_linux_gpu(), enc_flag, cap_flag)
+}
+
+pub fn encoder_backend_name(sel: LinuxBackendSelection) -> str {
+    if (sel.encoder == "nvenc" || sel.encoder == "vaapi") {
+        sel.encoder.clone()
+    } else {
+        "libx264-444"
+    }
+}
+
+pub fn capture_backend_name(sel: LinuxBackendSelection) -> str {
+    if (sel.capture == "pipewire") { "pipewire-dmabuf" } else { "x11-shm" }
+}
+
+pub linear struct V8CaptureEngine {
+    priv handle: V8EngineHandle,
+    priv copy_buf: Vec<u8>,
+}
+
+pub fn open_v8_engine(cfg: V8EngineConfig) -> V8CaptureEngine needs { LinuxNative } fails { CaptureLinuxError } {
+    let ir_flag: i32 = if (cfg.intra_refresh) { 1 } else { 0 }
+    let preset_str: str = if (cfg.preset.is_empty()) { DEFAULT_PRESET } else { cfg.preset }
+    let handle_opt: Option<V8EngineHandle> = provide { std.mem.Arena } {
+        let c_disp: std.ffi.CStr = cstr_of(cfg.display)?
+        let c_preset: std.ffi.CStr = cstr_of(preset_str)?
+        LinuxNative.v8_engine_create_ex(
+            c_disp,
+            cfg.width,
+            cfg.height,
+            cfg.fps,
+            c_preset,
+            cfg.base_crf,
+            cfg.max_kbps,
+            ir_flag,
+        )
+    }
+    let .Some(handle) = handle_opt else {
+        fail .NativeUnavailable { detail: "v8_engine_create_ex failed (X11/SHM/libx264 unavailable)" }
+    }
+    if (!cfg.chroma_444) {
+        let _rc: i32 = LinuxNative.v8_set_chroma_444(handle, 0)
+    }
+    V8CaptureEngine {
+        handle: handle,
+        copy_buf: Vec.filled(524288, 0),
+    }
+}
+
+pub fn open_v8_engine_headless(cfg: V8EngineConfig) -> V8CaptureEngine needs { LinuxNative } fails { CaptureLinuxError } {
+    let ir_flag: i32 = if (cfg.intra_refresh) { 1 } else { 0 }
+    let preset_str: str = if (cfg.preset.is_empty()) { DEFAULT_PRESET } else { cfg.preset }
+    let handle_opt: Option<V8EngineHandle> = provide { std.mem.Arena } {
+        let c_preset: std.ffi.CStr = cstr_of(preset_str)?
+        LinuxNative.v8_engine_create_headless(
+            cfg.width,
+            cfg.height,
+            cfg.fps,
+            c_preset,
+            cfg.base_crf,
+            cfg.max_kbps,
+            ir_flag,
+        )
+    }
+    let .Some(handle) = handle_opt else {
+        fail .NativeUnavailable { detail: "v8_engine_create_headless failed" }
+    }
+    if (!cfg.chroma_444) {
+        let _rc: i32 = LinuxNative.v8_set_chroma_444(handle, 0)
+    }
+    V8CaptureEngine {
+        handle: handle,
+        copy_buf: Vec.filled(524288, 0),
+    }
+}
+
+pub fn V8CaptureEngine.width(eng: V8CaptureEngine) -> i32 needs { LinuxNative } {
+    LinuxNative.v8_engine_width(eng.handle)
+}
+
+pub fn V8CaptureEngine.height(eng: V8CaptureEngine) -> i32 needs { LinuxNative } {
+    LinuxNative.v8_engine_height(eng.handle)
+}
+
+pub fn V8CaptureEngine.intra_refresh(eng: V8CaptureEngine) -> bool needs { LinuxNative } {
+    LinuxNative.v8_engine_intra_refresh(eng.handle) != 0
+}
+
+pub fn V8CaptureEngine.chroma_444(eng: V8CaptureEngine) -> bool needs { LinuxNative } {
+    LinuxNative.v8_engine_chroma_444(eng.handle) != 0
+}
+
+pub fn V8CaptureEngine.preset(eng: V8CaptureEngine) -> str needs { LinuxNative } {
+    LinuxNative.v8_engine_preset(eng.handle).to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+pub fn V8CaptureEngine.clear_damage(eng: V8CaptureEngine) needs { LinuxNative } {
+    LinuxNative.v8_engine_clear_damage(eng.handle)
+}
+
+pub fn V8CaptureEngine.set_intra_refresh(eng: V8CaptureEngine, enabled: bool) needs { LinuxNative } fails { CaptureLinuxError } {
+    let rc: i32 = LinuxNative.v8_set_intra_refresh(eng.handle, if (enabled) { 1 } else { 0 })
+    if (rc != 0) {
+        fail .EncodeFailed { code: rc, detail: "v8_set_intra_refresh failed" }
+    }
+}
+
+pub fn V8CaptureEngine.set_chroma_444(eng: V8CaptureEngine, enabled: bool) needs { LinuxNative } fails { CaptureLinuxError } {
+    let rc: i32 = LinuxNative.v8_set_chroma_444(eng.handle, if (enabled) { 1 } else { 0 })
+    if (rc != 0) {
+        fail .EncodeFailed { code: rc, detail: "v8_set_chroma_444 failed" }
+    }
+}
+
+pub fn V8CaptureEngine.request_ltr_recovery(eng: V8CaptureEngine, acked_frame_id: u32) -> i32 needs { LinuxNative } fails { CaptureLinuxError } {
+    let rc: i32 = LinuxNative.v8_request_ltr_recovery(eng.handle, acked_frame_id)
+    if (rc < 0) {
+        fail .EncodeFailed { code: rc, detail: "v8_request_ltr_recovery failed" }
+    }
+    rc
+}
+
+pub fn V8CaptureEngine.recovery_stats(eng: V8CaptureEngine) -> V8RecoveryStats needs { LinuxNative } {
+    let stats: V8RecoveryStats = zero_recovery_stats()
+    LinuxNative.v8_engine_get_recovery_stats(eng.handle, mut stats)
+    stats
+}
+
+pub fn V8CaptureEngine.wait_damage_rects(eng: V8CaptureEngine, timeout_ms: i32) -> Option<DamageBatch> needs { LinuxNative } {
+    let rect_buf: Vec<V8Rect> = Vec.filled(MAX_DIRTY_RECTS, empty_v8_rect())
+    let nrects: i32 = 0
+    let dirty_pct: f32 = 0.0
+    let damaged: i32 = LinuxNative.v8_engine_wait_damage_rects(
+        eng.handle,
+        timeout_ms,
+        mut rect_buf.items.slice_mut(0, MAX_DIRTY_RECTS),
+        MAX_DIRTY_RECTS.to_i32(),
+        mut nrects,
+        mut dirty_pct,
+    )
+    if (damaged == 0) {
+        return .None
+    }
+    let count: u64 = if (nrects <= 0) { 0 } else if (nrects.to_u64() > MAX_DIRTY_RECTS) { MAX_DIRTY_RECTS } else { nrects.to_u64() }
+    let out: Vec<V8Rect> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(rect_buf[i])
+    }
+    .Some(DamageBatch { rects: out, dirty_pct: dirty_pct })
+}
+
+fn finish_encoded_frame(mut eng: V8CaptureEngine, rc: i32, raw: V8Frame) -> Option<EncodedFrame> needs { LinuxNative } fails { CaptureLinuxError } {
+    if (rc < 0) {
+        fail .EncodeFailed { code: rc, detail: "v8_engine encode failed" }
+    }
+    if (rc == 0 || raw.size <= 0) {
+        return .None
+    }
+    let need: u64 = raw.size.to_u64()
+    if (eng.copy_buf.len() < need) {
+        eng.copy_buf = Vec.filled(need * 2, 0)
+    }
+    let copy_len: u64 = eng.copy_buf.len()
+    let copied: i32 = LinuxNative.v8_engine_copy_out(
+        eng.handle,
+        raw.size,
+        mut eng.copy_buf.items.slice_mut(0, copy_len),
+        copy_len.to_i32(),
+    )
+    if (copied < 0) {
+        fail .EncodeFailed { code: copied, detail: "v8_engine_copy_out failed" }
+    }
+    let annex_b: Vec<u8> = eng.copy_buf.slice(0, copied.to_u64())
+    .Some(EncodedFrame {
+        annex_b: annex_b,
+        is_keyframe: raw.is_keyframe != 0,
+        grab_us: if (raw.grab_us > 0) { raw.grab_us.to_u32() } else { 0 },
+        convert_us: if (raw.convert_us > 0) { raw.convert_us.to_u32() } else { 0 },
+        encode_us: if (raw.encode_us > 0) { raw.encode_us.to_u32() } else { 0 },
+        effective_crf: raw.effective_crf,
+        dirty_pct: raw.dirty_pct,
+        dirty_rects: raw.dirty_rects,
+        changed_rect: raw.changed_rect,
+        changed_pct: raw.changed_pct,
+        has_changed_rect: raw.has_changed_rect != 0,
+    })
+}
+
+pub fn V8CaptureEngine.encode(
+    mut eng: V8CaptureEngine,
+    full_grab: bool,
+    rects: [V8Rect],
+    force_idr: bool,
+    target_crf: f32,
+    max_kbps: i32,
+    use_roi: bool,
+) -> Option<EncodedFrame> needs { LinuxNative } fails { CaptureLinuxError } {
+    let raw: V8Frame = zero_v8_frame()
+    let rects_opt: Option<[V8Rect]> = if (rects.len() > 0) { .Some(rects) } else { .None }
+    let rc: i32 = LinuxNative.v8_engine_encode(
+        eng.handle,
+        if (full_grab) { 1 } else { 0 },
+        rects_opt,
+        rects.len().to_i32(),
+        if (force_idr) { 1 } else { 0 },
+        target_crf,
+        max_kbps,
+        if (use_roi) { 1 } else { 0 },
+        mut raw,
+    )
+    finish_encoded_frame(mut eng, rc, raw)?
+}
+
+pub fn V8CaptureEngine.encode_paintover(mut eng: V8CaptureEngine, max_kbps: i32) -> Option<EncodedFrame> needs { LinuxNative } fails { CaptureLinuxError } {
+    let empty_rects: [V8Rect] = []
+    eng.encode(false, empty_rects, false, PAINTOVER_CRF, max_kbps, false)?
+}
+
+pub fn V8CaptureEngine.encode_forced_idr(mut eng: V8CaptureEngine, target_crf: f32, max_kbps: i32) -> Option<EncodedFrame> needs { LinuxNative } fails { CaptureLinuxError } {
+    let empty_rects: [V8Rect] = []
+    eng.encode(false, empty_rects, true, target_crf, max_kbps, false)?
+}
+
+pub fn V8CaptureEngine.encode_bgrx(
+    mut eng: V8CaptureEngine,
+    bgrx: [u8],
+    stride: u64,
+    rects: [V8Rect],
+    force_idr: bool,
+    target_crf: f32,
+    max_kbps: i32,
+    use_roi: bool,
+) -> Option<EncodedFrame> needs { LinuxNative } fails { CaptureLinuxError } {
+    let w: i32 = LinuxNative.v8_engine_width(eng.handle)
+    let h: i32 = LinuxNative.v8_engine_height(eng.handle)
+    if (w <= 0 || h <= 0) {
+        fail .InvalidArgument { detail: "v8: invalid engine dimensions" }
+    }
+    let min_stride: u64 = w.to_u64() * 4
+    if (stride < min_stride) {
+        fail .InvalidArgument { detail: "v8: bgrx stride too small" }
+    }
+    let h_u64: u64 = h.to_u64()
+    if (stride > std.u64.MAX / h_u64 || bgrx.len() < stride * h_u64) {
+        fail .InvalidArgument { detail: "v8: bgrx buffer too small" }
+    }
+    let raw: V8Frame = zero_v8_frame()
+    let bgrx_opt: Option<[u8]> = .Some(bgrx)
+    let rects_opt: Option<[V8Rect]> = if (rects.len() > 0) { .Some(rects) } else { .None }
+    let rc: i32 = LinuxNative.v8_engine_encode_bgrx(
+        eng.handle,
+        bgrx_opt,
+        std.ffi.CSize.from_u64(stride),
+        rects_opt,
+        rects.len().to_i32(),
+        if (force_idr) { 1 } else { 0 },
+        target_crf,
+        max_kbps,
+        if (use_roi) { 1 } else { 0 },
+        mut raw,
+    )
+    finish_encoded_frame(mut eng, rc, raw)?
+}
+
+pub fn V8CaptureEngine.close(move eng: V8CaptureEngine) needs { LinuxNative } {
+    let V8CaptureEngine { handle, copy_buf: _ } = move eng
+    LinuxNative.v8_engine_destroy(handle)
+}
+
+pub fn nvenc_probe_version() -> Option<u32> needs { LinuxNative } {
+    let ver: u32 = 0
+    let err_buf: Vec<u8> = Vec.filled(256, 0)
+    let ok: i32 = LinuxNative.nvenc_probe(mut ver, mut err_buf.items.slice_mut(0, 256), std.ffi.CSize.from_u64(256))
+    if (ok != 0) { .Some(ver) } else { .None }
+}
+
+pub fn vaapi_probe_node(drm_node: str) -> bool needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let c_node: std.ffi.CStr = std.ffi.CStr.from_str(drm_node) catch {
+            std.Malformed { .. } => return false
+        }
+        let maj: i32 = 0
+        let min: i32 = 0
+        let h264_lp: i32 = 0
+        let hevc_lp: i32 = 0
+        let err_buf: Vec<u8> = Vec.filled(256, 0)
+        LinuxNative.vaapi_probe(
+            c_node,
+            mut maj,
+            mut min,
+            mut h264_lp,
+            mut hevc_lp,
+            mut err_buf.items.slice_mut(0, 256),
+            std.ffi.CSize.from_u64(256),
+        ) != 0
+    }
+}
+
+pub fn pipewire_probe_available() -> bool needs { LinuxNative } {
+    let err_buf: Vec<u8> = Vec.filled(256, 0)
+    LinuxNative.pw_probe(mut err_buf.items.slice_mut(0, 256), std.ffi.CSize.from_u64(256)) != 0
+}

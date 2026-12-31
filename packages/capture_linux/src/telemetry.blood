@@ -1,0 +1,114 @@
+namespace rhage_capture_linux;
+
+pub const PROC_CPU_DEBOUNCE_NS: u64 = 250000000
+
+pub fn parse_proc_stat_cpu_sec(stat_text: str) -> Option<f64> {
+    let rparen: u64 = 0
+    let found: bool = false
+    for i in 0..stat_text.len() {
+        if (stat_text.byte(i) == 41) {
+            rparen = i
+            found = true
+        }
+    }
+    if (!found || rparen + 2 >= stat_text.len()) {
+        return .None
+    }
+    let tail: str = stat_text[(rparen + 2)..stat_text.len()].trim()
+    let raw_parts: Vec<str> = tail.split(" ")
+    let fields: Vec<str> = Vec.new()
+    for part in raw_parts {
+        let p: str = part.trim()
+        if (!p.is_empty()) {
+            fields.push(p)
+        }
+    }
+    if (fields.len() < 13) {
+        return .None
+    }
+    let utime: u64 = std.num.parse_u64(fields[11]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let stime: u64 = std.num.parse_u64(fields[12]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some((utime + stime).to_f64() / 100.0)
+}
+
+pub fn read_proc_cpu_sec(pid: u32) -> Option<f64> needs { std.sys.Fs } {
+    let path: str = if (pid == 0) { "/proc/self/stat" } else { "/proc/$pid/stat" }
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    parse_proc_stat_cpu_sec(text)
+}
+
+pub struct ProcCpuTracker {
+    priv initialized: bool,
+    priv last_wall_ns: u64,
+    priv last_cpu_sec: f64,
+    priv last_pct: f64,
+}
+
+pub fn new_proc_cpu_tracker() -> ProcCpuTracker {
+    ProcCpuTracker {
+        initialized: false,
+        last_wall_ns: 0,
+        last_cpu_sec: 0.0,
+        last_pct: 0.0,
+    }
+}
+
+pub fn ProcCpuTracker.last_pct(t: ProcCpuTracker) -> f64 {
+    t.last_pct
+}
+
+pub fn ProcCpuTracker.sample_with_value(mut t: ProcCpuTracker, total_cpu_sec: f64, now_ns: u64) -> f64 {
+    if (t.initialized && now_ns >= t.last_wall_ns && (now_ns - t.last_wall_ns) < PROC_CPU_DEBOUNCE_NS) {
+        return t.last_pct
+    }
+    if (!t.initialized) {
+        t.initialized = true
+        t.last_wall_ns = now_ns
+        t.last_cpu_sec = total_cpu_sec
+        t.last_pct = 0.0
+        return 0.0
+    }
+    if (now_ns <= t.last_wall_ns) {
+        return t.last_pct
+    }
+    let dt_sec: f64 = (now_ns - t.last_wall_ns).to_f64() / 1000000000.0
+    let dcpu: f64 = total_cpu_sec - t.last_cpu_sec
+    if (dcpu < 0.0) {
+        dcpu = 0.0
+    }
+    t.last_wall_ns = now_ns
+    t.last_cpu_sec = total_cpu_sec
+    t.last_pct = (dcpu / dt_sec) * 100.0
+    t.last_pct
+}
+
+pub fn ProcCpuTracker.sample(mut t: ProcCpuTracker, extra_pids: [u32], now_ns: u64) -> f64 needs { std.sys.Fs } {
+    if (t.initialized && now_ns >= t.last_wall_ns && (now_ns - t.last_wall_ns) < PROC_CPU_DEBOUNCE_NS) {
+        return t.last_pct
+    }
+    let .Some(self_sec) = read_proc_cpu_sec(0) else {
+        return t.last_pct
+    }
+    let total: f64 = self_sec
+    for pid in extra_pids {
+        if (pid > 0) {
+            if read_proc_cpu_sec(pid) is .Some(sec) {
+                total += sec
+            }
+        }
+    }
+    t.sample_with_value(total, now_ns)
+}
+
+pub fn apply_socket_qos(fd: i32) -> bool needs { LinuxNative } {
+    LinuxNative.socket_apply_qos(fd) == 0
+}

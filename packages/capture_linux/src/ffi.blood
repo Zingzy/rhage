@@ -1,0 +1,432 @@
+namespace rhage_capture_linux;
+
+@derive(std.Eq, std.Show)
+pub enum CaptureLinuxError {
+    NativeUnavailable { detail: str },
+    InvalidArgument { detail: str },
+    EncodeFailed { code: i32, detail: str },
+    IoFailed { detail: str },
+    CommandFailed { detail: str },
+}
+
+@repr(transparent)
+pub struct V8EngineHandle {
+    priv raw: u64,
+}
+
+@repr(transparent)
+pub struct CursorCtxHandle {
+    priv raw: u64,
+}
+
+@repr(transparent)
+pub struct InputCtxHandle {
+    priv raw: u64,
+}
+
+@repr(transparent)
+pub struct UInputCtxHandle {
+    priv raw: u64,
+}
+
+@repr(transparent)
+pub struct OpusHandle {
+    priv raw: u64,
+}
+
+@repr(transparent)
+pub struct NvencHandle {
+    priv raw: u64,
+}
+
+@repr(transparent)
+pub struct VaapiHandle {
+    priv raw: u64,
+}
+
+@repr(transparent)
+pub struct PwStreamHandle {
+    priv raw: u64,
+}
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct V8Rect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct V8Frame {
+    pub data: u64,
+    pub size: i32,
+    pub is_keyframe: i32,
+    pub grab_us: i32,
+    pub convert_us: i32,
+    pub encode_us: i32,
+    pub effective_crf: f32,
+    pub dirty_pct: f32,
+    pub dirty_rects: i32,
+    pub changed_rect: V8Rect,
+    pub changed_pct: f32,
+    pub has_changed_rect: i32,
+}
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct V8RecoveryStats {
+    pub frames_encoded: u64,
+    pub idr_frames: u64,
+    pub intra_refresh_waves: u64,
+    pub ltr_recoveries: u64,
+    pub ltr_invalidated_refs: u64,
+    pub ltr_fallbacks: u64,
+    pub max_frame_bytes: i32,
+    pub max_p_frame_bytes: i32,
+    pub last_recovery_bytes: i32,
+    pub last_acked_frame_id: u32,
+}
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct RhageX11ProbeResult {
+    pub connected: i32,
+    pub width: i32,
+    pub height: i32,
+    pub depth: i32,
+    pub xdamage_ok: i32,
+    pub xdamage_major: i32,
+    pub xdamage_minor: i32,
+    pub xfixes_ok: i32,
+    pub xfixes_major: i32,
+    pub xfixes_minor: i32,
+    pub xrandr_ok: i32,
+    pub xrandr_major: i32,
+    pub xrandr_minor: i32,
+}
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct NvencConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: u32,
+    pub is_444: u32,
+    pub buffer_format: u32,
+    pub bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+    pub intra_refresh_period: u32,
+    pub intra_refresh_count: u32,
+    pub cuda_device_index: u32,
+}
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct NvencEncodeResult {
+    pub data: u64,
+    pub size: u32,
+    pub is_keyframe: u32,
+    pub encode_us: u32,
+    pub pts_us: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct VaapiConfig {
+    pub drm_node: std.ffi.CStr,
+    pub profile: i32,
+    pub rt_format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+    pub intra_period: u32,
+    pub prefer_low_power: i32,
+}
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct VaapiEncodeResult {
+    pub data: u64,
+    pub size: u32,
+    pub is_keyframe: u32,
+    pub encode_us: u32,
+    pub pts_us: u64,
+}
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct PwFrame {
+    pub dmabuf_fd: i32,
+    pub data_type: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub size: u32,
+    pub width: u32,
+    pub height: u32,
+    pub drm_fourcc: u32,
+    pub drm_modifier: u64,
+    pub pts_us: u64,
+    pub sequence: u64,
+    pub pw_buffer_handle: u64,
+}
+
+pub fn empty_v8_rect() -> V8Rect {
+    V8Rect { x0: 0, y0: 0, x1: 0, y1: 0 }
+}
+
+pub fn zero_v8_frame() -> V8Frame {
+    V8Frame {
+        data: 0,
+        size: 0,
+        is_keyframe: 0,
+        grab_us: 0,
+        convert_us: 0,
+        encode_us: 0,
+        effective_crf: 0.0,
+        dirty_pct: 0.0,
+        dirty_rects: 0,
+        changed_rect: empty_v8_rect(),
+        changed_pct: 0.0,
+        has_changed_rect: 0,
+    }
+}
+
+pub fn zero_recovery_stats() -> V8RecoveryStats {
+    V8RecoveryStats {
+        frames_encoded: 0,
+        idr_frames: 0,
+        intra_refresh_waves: 0,
+        ltr_recoveries: 0,
+        ltr_invalidated_refs: 0,
+        ltr_fallbacks: 0,
+        max_frame_bytes: 0,
+        max_p_frame_bytes: 0,
+        last_recovery_bytes: 0,
+        last_acked_frame_id: 0,
+    }
+}
+
+pub fn zero_x11_probe_result() -> RhageX11ProbeResult {
+    RhageX11ProbeResult {
+        connected: 0,
+        width: 0,
+        height: 0,
+        depth: 0,
+        xdamage_ok: 0,
+        xdamage_major: 0,
+        xdamage_minor: 0,
+        xfixes_ok: 0,
+        xfixes_major: 0,
+        xfixes_minor: 0,
+        xrandr_ok: 0,
+        xrandr_major: 0,
+        xrandr_minor: 0,
+    }
+}
+
+pub fn zero_pw_frame() -> PwFrame {
+    PwFrame {
+        dmabuf_fd: -1,
+        data_type: 0,
+        offset: 0,
+        stride: 0,
+        size: 0,
+        width: 0,
+        height: 0,
+        drm_fourcc: 0,
+        drm_modifier: 0,
+        pts_us: 0,
+        sequence: 0,
+        pw_buffer_handle: 0,
+    }
+}
+
+pub extern service LinuxNative {
+    fn platform_is_linux() -> i32 = "rhage_platform_is_linux"
+    fn dlopen_probe(soname: std.ffi.CStr, symbol: std.ffi.CStr) -> i32 = "rhage_dlopen_probe"
+
+    fn v8_engine_create_ex(
+        display_name: std.ffi.CStr,
+        width: i32,
+        height: i32,
+        fps: i32,
+        preset: std.ffi.CStr,
+        base_crf: f32,
+        max_kbps: i32,
+        b_intra_refresh: i32,
+    ) -> Option<V8EngineHandle> = "v8_engine_create_ex"
+
+    fn v8_engine_create_headless(
+        width: i32,
+        height: i32,
+        fps: i32,
+        preset: std.ffi.CStr,
+        base_crf: f32,
+        max_kbps: i32,
+        b_intra_refresh: i32,
+    ) -> Option<V8EngineHandle> = "v8_engine_create_headless"
+
+    fn v8_engine_destroy(eng: V8EngineHandle) = "v8_engine_destroy"
+    fn v8_engine_width(eng: V8EngineHandle) -> i32 = "v8_engine_width"
+    fn v8_engine_height(eng: V8EngineHandle) -> i32 = "v8_engine_height"
+    fn v8_engine_intra_refresh(eng: V8EngineHandle) -> i32 = "v8_engine_intra_refresh"
+    fn v8_engine_chroma_444(eng: V8EngineHandle) -> i32 = "v8_engine_chroma_444"
+    fn v8_engine_preset(eng: V8EngineHandle) -> std.ffi.CStr = "v8_engine_preset"
+    fn v8_engine_clear_damage(eng: V8EngineHandle) = "v8_engine_clear_damage"
+    fn v8_set_intra_refresh(eng: V8EngineHandle, enabled: i32) -> i32 = "v8_set_intra_refresh"
+    fn v8_set_chroma_444(eng: V8EngineHandle, enabled: i32) -> i32 = "v8_set_chroma_444"
+    fn v8_request_ltr_recovery(eng: V8EngineHandle, acked_frame_id: u32) -> i32 = "v8_request_ltr_recovery"
+    fn v8_engine_get_recovery_stats(eng: V8EngineHandle, mut out: V8RecoveryStats) = "v8_engine_get_recovery_stats"
+
+    fn v8_engine_wait_damage_rects(
+        eng: V8EngineHandle,
+        timeout_ms: i32,
+        @ptr mut out_rects: [V8Rect],
+        max_rects: i32,
+        mut out_nrects: i32,
+        mut out_dirty_pct: f32,
+    ) -> i32 = "v8_engine_wait_damage_rects"
+
+    fn v8_engine_encode(
+        eng: V8EngineHandle,
+        full_grab: i32,
+        @ptr rects: Option<[V8Rect]>,
+        nrects: i32,
+        force_idr: i32,
+        target_crf: f32,
+        max_kbps: i32,
+        use_roi: i32,
+        mut out: V8Frame,
+    ) -> i32 = "v8_engine_encode"
+
+    fn v8_engine_encode_bgrx(
+        eng: V8EngineHandle,
+        @ptr bgrx: Option<[u8]>,
+        bgrx_stride: std.ffi.CSize,
+        @ptr rects: Option<[V8Rect]>,
+        nrects: i32,
+        force_idr: i32,
+        target_crf: f32,
+        max_kbps: i32,
+        use_roi: i32,
+        mut out: V8Frame,
+    ) -> i32 = "v8_engine_encode_bgrx"
+
+    fn v8_engine_copy_out(
+        eng: V8EngineHandle,
+        size: i32,
+        @ptr mut dst: [u8],
+        dst_cap: i32,
+    ) -> i32 = "v8_engine_copy_out"
+
+    fn cursor_open(display_name: std.ffi.CStr, hide_remote: i32) -> Option<CursorCtxHandle> = "rhage_cursor_open"
+    fn cursor_available(ctx: CursorCtxHandle) -> i32 = "rhage_cursor_available"
+    fn cursor_is_hidden(ctx: CursorCtxHandle) -> i32 = "rhage_cursor_is_hidden"
+    fn cursor_set_hidden(ctx: CursorCtxHandle, hide: i32) -> i32 = "rhage_cursor_set_hidden"
+    fn cursor_grab(
+        ctx: CursorCtxHandle,
+        mut out_hx: u16,
+        mut out_hy: u16,
+        mut out_w: u16,
+        mut out_h: u16,
+        @ptr mut out_rgba: [u8],
+        max_rgba: i32,
+        mut out_unchanged_serial: i32,
+    ) -> i32 = "rhage_cursor_grab"
+    fn cursor_close(ctx: CursorCtxHandle) = "rhage_cursor_close"
+
+    fn input_open(display_name: std.ffi.CStr, width: i32, height: i32) -> Option<InputCtxHandle> = "rhage_input_open"
+    fn input_set_size(ctx: InputCtxHandle, width: i32, height: i32) = "rhage_input_set_size"
+    fn input_move(ctx: InputCtxHandle, nx: f64, ny: f64) -> i32 = "rhage_input_move"
+    fn input_button(ctx: InputCtxHandle, button: u8, down: i32, nx: f64, ny: f64) -> i32 = "rhage_input_button"
+    fn input_wheel(ctx: InputCtxHandle, has_pos: i32, nx: f64, ny: f64, dx: i32, dy: i32) -> i32 = "rhage_input_wheel"
+    fn input_key(ctx: InputCtxHandle, keysym: u32, down: i32) -> i32 = "rhage_input_key"
+    fn input_release_all(ctx: InputCtxHandle) -> i32 = "rhage_input_release_all"
+    fn input_close(ctx: InputCtxHandle) = "rhage_input_close"
+
+    fn uinput_display_supports(display_name: std.ffi.CStr) -> i32 = "rhage_uinput_display_supports"
+    fn uinput_open() -> Option<UInputCtxHandle> = "rhage_uinput_open"
+    fn uinput_emit_wheel(ctx: UInputCtxHandle, hi_x: i32, low_x: i32, hi_y: i32, low_y: i32) -> i32 = "rhage_uinput_emit_wheel"
+    fn uinput_close(ctx: UInputCtxHandle) = "rhage_uinput_close"
+
+    fn x11_probe(display_name: std.ffi.CStr, mut out: RhageX11ProbeResult) -> i32 = "rhage_x11_probe"
+    fn socket_apply_qos(fd: i32) -> i32 = "rhage_socket_apply_qos"
+
+    fn opus_probe() -> i32 = "rhage_opus_probe"
+    fn opus_open(sample_rate: i32, channels: i32, bitrate_bps: i32) -> Option<OpusHandle> = "rhage_opus_open"
+    fn opus_encode(
+        h: OpusHandle,
+        @ptr pcm16: [u8],
+        frame_samples_per_ch: i32,
+        @ptr mut out: [u8],
+        out_cap: i32,
+    ) -> i32 = "rhage_opus_encode"
+    fn opus_close(h: OpusHandle) = "rhage_opus_close"
+
+    fn nvenc_probe(mut out_max_version: u32, @ptr mut err_buf: [u8], err_cap: std.ffi.CSize) -> i32 = "pulse_nvenc_probe"
+    fn nvenc_create(cfg: NvencConfig, @ptr mut err_buf: [u8], err_cap: std.ffi.CSize) -> Option<NvencHandle> = "pulse_nvenc_create"
+    fn nvenc_update_rate(
+        enc: NvencHandle,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
+        @ptr mut err_buf: [u8],
+        err_cap: std.ffi.CSize,
+    ) -> i32 = "pulse_nvenc_update_rate"
+    fn nvenc_destroy(enc: NvencHandle) = "pulse_nvenc_destroy"
+
+    fn vaapi_probe(
+        drm_node: std.ffi.CStr,
+        mut out_va_major: i32,
+        mut out_va_minor: i32,
+        mut out_has_h264_lp: i32,
+        mut out_has_hevc_lp: i32,
+        @ptr mut err_buf: [u8],
+        err_cap: std.ffi.CSize,
+    ) -> i32 = "pulse_vaapi_probe"
+    fn vaapi_create(cfg: VaapiConfig, @ptr mut err_buf: [u8], err_cap: std.ffi.CSize) -> Option<VaapiHandle> = "pulse_vaapi_create"
+    fn vaapi_entrypoint(enc: VaapiHandle) -> i32 = "pulse_vaapi_entrypoint"
+    fn vaapi_update_rate(
+        enc: VaapiHandle,
+        bitrate_bps: u32,
+        @ptr mut err_buf: [u8],
+        err_cap: std.ffi.CSize,
+    ) -> i32 = "pulse_vaapi_update_rate"
+    fn vaapi_destroy(enc: VaapiHandle) = "pulse_vaapi_destroy"
+
+    fn pw_probe(@ptr mut err_buf: [u8], err_cap: std.ffi.CSize) -> i32 = "pulse_pw_probe"
+    fn pw_create(
+        pipewire_fd: i32,
+        node_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        drm_fourcc: u32,
+        drm_modifier: u64,
+        @ptr mut err_buf: [u8],
+        err_cap: std.ffi.CSize,
+    ) -> Option<PwStreamHandle> = "pulse_pw_create"
+    fn pw_dequeue_frame(
+        stream: PwStreamHandle,
+        timeout_ms: i32,
+        mut out_frame: PwFrame,
+        @ptr mut err_buf: [u8],
+        err_cap: std.ffi.CSize,
+    ) -> i32 = "pulse_pw_dequeue_frame"
+    fn pw_release_frame(stream: PwStreamHandle, pw_buffer_handle: u64) = "pulse_pw_release_frame"
+    fn pw_destroy(stream: PwStreamHandle) = "pulse_pw_destroy"
+}
+
+pub fn decode_err_buf(buf: [u8], fallback: str) -> str {
+    let end: u64 = 0
+    while (end < buf.len() && buf[end] != 0) {
+        end += 1
+    }
+    if (end == 0) {
+        return fallback.clone()
+    }
+    std.text.from_utf8_slice(buf[0..end]) catch {
+        std.Malformed { .. } => fallback.clone()
+    }
+}
+
+pub fn cstr_of(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { CaptureLinuxError } {
+    std.ffi.CStr.from_str(s) catch {
+        std.Malformed { .. } => fail .InvalidArgument { detail: "string contains interior NUL byte" }
+    }
+}

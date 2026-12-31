@@ -1,0 +1,170 @@
+namespace rhage_capture_linux;
+
+pub const MAX_CLIPBOARD_BYTES: u64 = 1048576
+pub const CLIPBOARD_TIMEOUT_NS: u64 = 500000000
+
+pub fn env_with_display(base_env: [str], display: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base_env.len() + 1)
+    for kv in base_env {
+        if (!display.is_empty() && kv.starts_with("DISPLAY=")) {
+            continue
+        }
+        out.push(kv.clone())
+    }
+    if (!display.is_empty()) {
+        out.push("DISPLAY=$display")
+    }
+    out
+}
+
+pub fn truncate_clipboard_utf8(text: str, max_bytes: u64) -> str {
+    if (text.len() <= max_bytes) {
+        return text.clone()
+    }
+    let cut: u64 = text.floor_char_boundary(max_bytes)
+    text[0..cut]
+}
+
+fn current_env_with_display(display: str) -> Vec<str> needs { std.sys.Env } {
+    let raw: Vec<(str, str)> = std.sys.Env.vars()
+    let pairs: Vec<str> = Vec.with_capacity(raw.len() + 1)
+    for (k, v) in raw {
+        if (!display.is_empty() && k == "DISPLAY") {
+            continue
+        }
+        pairs.push("$k=$v")
+    }
+    if (!display.is_empty()) {
+        pairs.push("DISPLAY=$display")
+    }
+    pairs
+}
+
+fn build_clip_command(program: str, args: [str], display: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd_args: Vec<str> = Vec.with_capacity(args.len())
+    for a in args {
+        cmd_args.push(a.clone())
+    }
+    std.sys.Command {
+        program: program.clone(),
+        args: cmd_args,
+        cwd: "",
+        env: .Some(current_env_with_display(display)),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: CLIPBOARD_TIMEOUT_NS,
+    }
+}
+
+fn try_set_clipboard_tool(program: str, args: [str], display: str, payload: [u8]) -> Result<bool, str> needs { std.sys.Process, std.sys.Env } {
+    let cmd: std.sys.Command = build_clip_command(program, args, display)
+    let child_res: Result<std.sys.PipeChild, std.sys.IoError> = try {
+        std.sys.spawn_stdin(cmd)?
+    }
+    let .Ok(child) = child_res else {
+        return .Ok(false)
+    }
+    let _write_res: Result<(), std.sys.IoError> = try {
+        let c: std.sys.PipeChild = move child
+        let _w: Result<(), std.sys.IoError> = try {
+            c.write_all(payload)?
+        }
+        let exit: std.sys.Exit = std.sys.PipeChild.close_exit(move c)?
+        match (exit) {
+            std.sys.Exit.Code { code } => if (code == 0) {
+                return .Ok(true)
+            } else {
+                return .Err("$program exited with code $code")
+            },
+            _ => return .Err("$program did not exit cleanly"),
+        }
+    }
+    .Err("$program failed")
+}
+
+pub fn set_clipboard(display: str, text: str) needs { std.sys.Process, std.sys.Env } fails { CaptureLinuxError } {
+    let clipped: str = truncate_clipboard_utf8(text, MAX_CLIPBOARD_BYTES)
+    let payload: Vec<u8> = std.bytes.of_str(clipped)
+    let r1: Result<bool, str> = try_set_clipboard_tool("xclip", ["-selection", "clipboard", "-i"], display, payload)
+    if (r1 is .Ok(true)) {
+        return
+    }
+    let r2: Result<bool, str> = try_set_clipboard_tool("xsel", ["-b", "-i"], display, payload)
+    if (r2 is .Ok(true)) {
+        return
+    }
+    match (r2) {
+        .Err(msg) => fail .CommandFailed { detail: msg },
+        .Ok(_) => match (r1) {
+            .Err(msg) => fail .CommandFailed { detail: msg },
+            .Ok(_) => (),
+        },
+    }
+}
+
+fn is_empty_selection_error(stderr_text: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(stderr_text.trim())
+    if (lower.contains("can't open display")) {
+        return false
+    }
+    lower.is_empty() ||
+    lower.contains("not available") ||
+    lower.contains("no selection") ||
+    lower.contains("empty")
+}
+
+fn try_get_clipboard_tool(program: str, args: [str], display: str) -> Result<Option<str>, str> needs { std.sys.Process, std.sys.Env } {
+    let cmd: std.sys.Command = build_clip_command(program, args, display)
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Ok(.None),
+        std.sys.Nonzero { output } => {
+            if (output.stdout.is_empty() && is_empty_selection_error(output.stderr)) {
+                return .Ok(.Some(""))
+            }
+            return .Err("$program failed: ${output.stderr.trim()}")
+        },
+    }
+    .Ok(.Some(truncate_clipboard_utf8(out.stdout, MAX_CLIPBOARD_BYTES).clone()))
+}
+
+pub fn get_clipboard(display: str) -> str needs { std.sys.Process, std.sys.Env } fails { CaptureLinuxError } {
+    let r1: Result<Option<str>, str> = try_get_clipboard_tool("xclip", ["-selection", "clipboard", "-o"], display)
+    if r1 is .Ok(.Some(text)) {
+        return text.clone()
+    }
+    let r2: Result<Option<str>, str> = try_get_clipboard_tool("xsel", ["-b", "-o"], display)
+    if r2 is .Ok(.Some(text)) {
+        return text.clone()
+    }
+    match (r2) {
+        .Err(msg) => fail .CommandFailed { detail: msg },
+        .Ok(_) => match (r1) {
+            .Err(msg) => fail .CommandFailed { detail: msg },
+            .Ok(_) => "",
+        },
+    }
+}
+
+pub struct ClipboardSync {
+    priv last_text: str,
+}
+
+pub fn new_clipboard_sync() -> ClipboardSync {
+    ClipboardSync { last_text: "" }
+}
+
+pub fn ClipboardSync.seed(mut s: ClipboardSync, display: str) needs { std.sys.Process, std.sys.Env } {
+    let text: str = get_clipboard(display) catch {
+        _ => return
+    }
+    s.last_text = text
+}
+
+pub fn ClipboardSync.poll(mut s: ClipboardSync, display: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { CaptureLinuxError } {
+    let text: str = get_clipboard(display)?
+    if (text == s.last_text) {
+        return .None
+    }
+    s.last_text = text.clone()
+    .Some(text)
+}

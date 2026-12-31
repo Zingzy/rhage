@@ -1,0 +1,215 @@
+namespace rhage_capture_linux;
+
+pub const RESIZE_CMD_TIMEOUT_NS: u64 = 2000000000
+
+pub struct XrandrQuery {
+    pub primary_output: str,
+    pub modes: Set<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Modeline {
+    pub name: str,
+    pub timing_args: Vec<str>,
+}
+
+fn split_ws_fields(line: str) -> Vec<str> {
+    let normalized: str = line.replace("\t", " ")
+    let parts: Vec<str> = normalized.split(" ")
+    let out: Vec<str> = Vec.new()
+    for p in parts {
+        let t: str = p.trim()
+        if (!t.is_empty()) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn parse_xrandr_query(output: str) -> XrandrQuery {
+    let best_output: str = ""
+    let best_modes: Set<str> = Set.new()
+    let best_is_primary: bool = false
+
+    let cur_output: str = ""
+    let cur_modes: Set<str> = Set.new()
+    let cur_is_primary: bool = false
+
+    let lines: Vec<str> = output.lines()
+    for raw_line in lines {
+        if (raw_line.is_empty()) {
+            continue
+        }
+        let b0: u8 = raw_line.byte(0)
+        if (b0 == 32 || b0 == 9) {
+            if (!cur_output.is_empty()) {
+                let fields: Vec<str> = split_ws_fields(raw_line)
+                if (fields.len() > 0) {
+                    let _ins: bool = cur_modes.insert(fields[0].clone())
+                }
+            }
+            continue
+        }
+        if (!cur_output.is_empty()) {
+            if (best_output.is_empty() || (cur_is_primary && !best_is_primary)) {
+                best_output = cur_output.clone()
+                best_modes = cur_modes
+                best_is_primary = cur_is_primary
+            }
+        }
+        cur_output = ""
+        cur_modes = Set.new()
+        cur_is_primary = false
+
+        let fields: Vec<str> = split_ws_fields(raw_line)
+        if (fields.len() >= 2 && fields[1] == "connected") {
+            cur_output = fields[0].clone()
+            for i in 2..fields.len() {
+                if (fields[i] == "primary") {
+                    cur_is_primary = true
+                    break
+                }
+            }
+        }
+    }
+    if (!cur_output.is_empty()) {
+        if (best_output.is_empty() || (cur_is_primary && !best_is_primary)) {
+            best_output = cur_output
+            best_modes = cur_modes
+        }
+    }
+    XrandrQuery { primary_output: best_output, modes: best_modes }
+}
+
+pub fn parse_modeline(output: str) -> Option<Modeline> {
+    let lines: Vec<str> = output.lines()
+    for raw_line in lines {
+        let line: str = raw_line.trim()
+        if (!line.starts_with("Modeline ")) {
+            continue
+        }
+        let fields: Vec<str> = split_ws_fields(line)
+        if (fields.len() < 11) {
+            continue
+        }
+        let name: str = fields[1].replace("\"", "")
+        if (name.is_empty()) {
+            continue
+        }
+        let timing_args: Vec<str> = Vec.with_capacity(fields.len() - 2)
+        for i in 2..fields.len() {
+            timing_args.push(fields[i].clone())
+        }
+        return .Some(Modeline { name: name, timing_args: timing_args })
+    }
+    .None
+}
+
+fn run_display_cmd(display: str, program: str, args: [str]) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let env_vars: Vec<(str, str)> = std.sys.Env.vars()
+    let env_pairs: Vec<str> = Vec.with_capacity(env_vars.len() + 1)
+    for (k, v) in env_vars {
+        if (!display.is_empty() && k == "DISPLAY") {
+            continue
+        }
+        env_pairs.push("$k=$v")
+    }
+    if (!display.is_empty()) {
+        env_pairs.push("DISPLAY=$display")
+    }
+    let cmd_args: Vec<str> = Vec.with_capacity(args.len())
+    for a in args {
+        cmd_args.push(a.clone())
+    }
+    let cmd: std.sys.Command = std.sys.Command {
+        program: program.clone(),
+        args: cmd_args,
+        cwd: "",
+        env: .Some(env_pairs),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: RESIZE_CMD_TIMEOUT_NS,
+    }
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Err("$program unavailable or timed out"),
+        std.sys.Nonzero { output } => return .Err("${output.stdout}${output.stderr}".trim()),
+    }
+    .Ok(out.stdout)
+}
+
+pub fn apply_display_resize(display: str, width: i32, height: i32, fps_in: i32) needs { std.sys.Process, std.sys.Env } fails { CaptureLinuxError } {
+    let dims: Dimensions = clamp_resize_dimensions(width, height)
+    let fps: i32 = if (fps_in <= 0) { 60 } else { fps_in }
+    let w_str: str = "${dims.width}"
+    let h_str: str = "${dims.height}"
+    let fps_str: str = "$fps"
+    let want_mode: str = "${dims.width}x${dims.height}"
+
+    let q_res: Result<str, str> = run_display_cmd(display, "xrandr", ["--query"])
+    let .Ok(q_out) = q_res else {
+        let err_msg: str = match (q_res) { .Err(m) => m, .Ok(_) => "xrandr --query failed" }
+        fail .CommandFailed { detail: "xrandr --query failed: $err_msg" }
+    }
+    let query: XrandrQuery = parse_xrandr_query(q_out)
+
+    if (query.primary_output.is_empty()) {
+        let fb_res: Result<str, str> = run_display_cmd(display, "xrandr", ["--fb", want_mode.clone()])
+        if fb_res is .Err(msg) {
+            fail .CommandFailed { detail: "xrandr --fb $want_mode failed: $msg" }
+        }
+        return
+    }
+
+    if (query.modes.contains(want_mode)) {
+        let r: Result<str, str> = run_display_cmd(display, "xrandr", ["--output", query.primary_output.clone(), "--mode", want_mode.clone()])
+        if (r is .Ok(_)) {
+            return
+        }
+    }
+
+    let modeline_opt: Option<Modeline> = .None
+    if run_display_cmd(display, "cvt", [w_str.clone(), h_str.clone(), fps_str.clone()]) is .Ok(out) {
+        modeline_opt = parse_modeline(out)
+    }
+    if (modeline_opt.is_none()) {
+        if run_display_cmd(display, "gtf", [w_str.clone(), h_str.clone(), fps_str.clone()]) is .Ok(out) {
+            modeline_opt = parse_modeline(out)
+        }
+    }
+
+    let last_err: str = ""
+    if modeline_opt is .Some(ml) {
+        if (!query.modes.contains(ml.name)) {
+            let newmode_args: Vec<str> = Vec.with_capacity(ml.timing_args.len() + 2)
+            newmode_args.push("--newmode")
+            newmode_args.push(ml.name.clone())
+            for arg in ml.timing_args {
+                newmode_args.push(arg.clone())
+            }
+            let _nm: Result<str, str> = run_display_cmd(display, "xrandr", newmode_args)
+            let _am: Result<str, str> = run_display_cmd(display, "xrandr", ["--addmode", query.primary_output.clone(), ml.name.clone()])
+        }
+        let mode_res: Result<str, str> = run_display_cmd(display, "xrandr", ["--output", query.primary_output.clone(), "--mode", ml.name.clone()])
+        match (mode_res) {
+            .Ok(_) => return,
+            .Err(msg) => last_err = "xrandr --output ${query.primary_output} --mode ${ml.name} failed: $msg",
+        }
+    }
+
+    if (!query.modes.contains(want_mode)) {
+        if run_display_cmd(display, "xrandr", ["--output", query.primary_output.clone(), "--mode", want_mode.clone()]) is .Ok(_) {
+            return
+        }
+    }
+
+    let fb_res: Result<str, str> = run_display_cmd(display, "xrandr", ["--fb", want_mode.clone()])
+    match (fb_res) {
+        .Ok(_) => return,
+        .Err(msg) => {
+            if (last_err.is_empty()) {
+                last_err = "xrandr --fb $want_mode failed: $msg"
+            }
+        },
+    }
+    fail .CommandFailed { detail: if (last_err.is_empty()) { "xrandr resize did not apply" } else { last_err } }
+}

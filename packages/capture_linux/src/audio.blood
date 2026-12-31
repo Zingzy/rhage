@@ -1,0 +1,291 @@
+namespace rhage_capture_linux;
+
+pub const AUDIO_WIRE_MAGIC: u8 = 0x04
+pub const AUDIO_WIRE_HEADER_LEN: u64 = 20
+pub const AUDIO_CODEC_PCM16: u8 = 1
+pub const AUDIO_CODEC_OPUS: u8 = 2
+
+pub const AUDIO_DEFAULT_SAMPLE_RATE: u32 = 48000
+pub const AUDIO_DEFAULT_CHANNELS: u8 = 2
+pub const AUDIO_DEFAULT_FRAME_MS: u8 = 20
+pub const AUDIO_DEFAULT_SAMPLES_PER_CH: u64 = 960
+pub const AUDIO_DEFAULT_PCM16_FRAME_BYTES: u64 = 3840
+pub const OPUS_DEFAULT_BITRATE_BPS: i32 = 96000
+pub const OPUS_MAX_PACKET_BYTES: u64 = 4000
+
+@derive(std.Eq, std.Show, Copy)
+pub struct AudioFrameHeader {
+    pub magic: u8,
+    pub codec: u8,
+    pub channels: u8,
+    pub frame_ms: u8,
+    pub sample_rate: u32,
+    pub seq: u32,
+    pub server_pts_us: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EncodedAudioPayload {
+    pub codec: u8,
+    pub data: Vec<u8>,
+}
+
+pub struct AudioCaptureOptions {
+    pub enabled: bool,
+    pub device: str,
+    pub pw_cat_path: str,
+    pub parec_path: str,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_ms: u8,
+}
+
+pub fn encode_audio_header(hdr: AudioFrameHeader) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(AUDIO_WIRE_HEADER_LEN)
+    b.push_byte(AUDIO_WIRE_MAGIC)
+    b.push_byte(hdr.codec)
+    b.push_byte(hdr.channels)
+    b.push_byte(hdr.frame_ms)
+    b.push_u32_le(hdr.sample_rate)
+    b.push_u32_le(hdr.seq)
+    b.push_u64_le(hdr.server_pts_us)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_audio_frame(hdr: AudioFrameHeader, payload: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(AUDIO_WIRE_HEADER_LEN + payload.len())
+    b.push_byte(AUDIO_WIRE_MAGIC)
+    b.push_byte(hdr.codec)
+    b.push_byte(hdr.channels)
+    b.push_byte(hdr.frame_ms)
+    b.push_u32_le(hdr.sample_rate)
+    b.push_u32_le(hdr.seq)
+    b.push_u64_le(hdr.server_pts_us)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_audio_header(pkt: [u8]) -> AudioFrameHeader fails { CaptureLinuxError } {
+    if (pkt.len() < AUDIO_WIRE_HEADER_LEN) {
+        fail .InvalidArgument { detail: "v8-audio: truncated 0x04 packet" }
+    }
+    if (pkt[0] != AUDIO_WIRE_MAGIC) {
+        fail .InvalidArgument { detail: "v8-audio: unexpected magic byte" }
+    }
+    let sample_rate: u32 = pkt[4].to_u32() |
+        (pkt[5].to_u32() << 8) |
+        (pkt[6].to_u32() << 16) |
+        (pkt[7].to_u32() << 24)
+    let seq: u32 = pkt[8].to_u32() |
+        (pkt[9].to_u32() << 8) |
+        (pkt[10].to_u32() << 16) |
+        (pkt[11].to_u32() << 24)
+    let pts_lo: u64 = (pkt[12].to_u32() |
+        (pkt[13].to_u32() << 8) |
+        (pkt[14].to_u32() << 16) |
+        (pkt[15].to_u32() << 24)).to_u64()
+    let pts_hi: u64 = (pkt[16].to_u32() |
+        (pkt[17].to_u32() << 8) |
+        (pkt[18].to_u32() << 16) |
+        (pkt[19].to_u32() << 24)).to_u64()
+    AudioFrameHeader {
+        magic: pkt[0],
+        codec: pkt[1],
+        channels: pkt[2],
+        frame_ms: pkt[3],
+        sample_rate: sample_rate,
+        seq: seq,
+        server_pts_us: pts_lo | (pts_hi << 32),
+    }
+}
+
+pub fn build_pw_cat_args(device: str, sample_rate: u32, channels: u8, frame_ms: u8) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("--record")
+    args.push("--raw")
+    args.push("--format=s16")
+    args.push("--rate=$sample_rate")
+    args.push("--channels=$channels")
+    args.push("--latency=${frame_ms}ms")
+    args.push("-P")
+    args.push("stream.capture.sink=true")
+    let dev: str = device.trim()
+    if (!dev.is_empty()) {
+        args.push("--target=$dev")
+    }
+    args.push("-")
+    args
+}
+
+pub fn build_parec_args(device: str, sample_rate: u32, channels: u8, frame_ms: u8) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("--format=s16le")
+    args.push("--rate=$sample_rate")
+    args.push("--channels=$channels")
+    args.push("--latency-msec=$frame_ms")
+    let dev: str = device.trim()
+    if (!dev.is_empty()) {
+        args.push("--device=$dev")
+    }
+    args
+}
+
+pub fn normalize_monitor_sink_name(sink_raw: str) -> str {
+    let sink: str = sink_raw.trim()
+    if (sink.is_empty() || sink == "@DEFAULT_SINK@") {
+        return ""
+    }
+    if (sink.ends_with(".monitor")) {
+        return sink
+    }
+    "$sink.monitor"
+}
+
+pub fn detect_default_monitor_device() -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.Command {
+        program: "pactl",
+        args: ["get-default-sink"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 1000000000,
+    }
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "",
+        std.sys.Nonzero { .. } => return "",
+    }
+    normalize_monitor_sink_name(out.stdout)
+}
+
+pub linear struct DynamicOpusEncoder {
+    priv handle: OpusHandle,
+    priv sample_rate: u32,
+    priv channels: u8,
+    priv out_buf: Vec<u8>,
+}
+
+pub fn try_open_opus_encoder(
+    sample_rate_in: u32,
+    channels_in: u8,
+    bitrate_bps_in: i32,
+) -> DynamicOpusEncoder needs { LinuxNative } fails { CaptureLinuxError } {
+    let sample_rate: u32 = if (sample_rate_in == 0) { AUDIO_DEFAULT_SAMPLE_RATE } else { sample_rate_in }
+    let channels: u8 = if (channels_in == 0) { AUDIO_DEFAULT_CHANNELS } else { channels_in }
+    let bitrate_bps: i32 = if (bitrate_bps_in <= 0) { OPUS_DEFAULT_BITRATE_BPS } else { bitrate_bps_in }
+    let handle_opt: Option<OpusHandle> = LinuxNative.opus_open(
+        sample_rate.to_i32(),
+        channels.to_i32(),
+        bitrate_bps,
+    )
+    let .Some(handle) = handle_opt else {
+        fail .NativeUnavailable { detail: "v8-audio: libopus unavailable via dlopen" }
+    }
+    DynamicOpusEncoder {
+        handle: handle,
+        sample_rate: sample_rate,
+        channels: channels,
+        out_buf: Vec.filled(OPUS_MAX_PACKET_BYTES, 0),
+    }
+}
+
+pub fn DynamicOpusEncoder.encode(mut enc: DynamicOpusEncoder, pcm16: [u8]) -> EncodedAudioPayload needs { LinuxNative } fails { CaptureLinuxError } {
+    let bytes_per_sample_frame: u64 = enc.channels.to_u64() * 2
+    if (pcm16.len() == 0 || bytes_per_sample_frame == 0 || (pcm16.len() % bytes_per_sample_frame) != 0) {
+        fail .InvalidArgument { detail: "v8-audio: invalid PCM16 frame size" }
+    }
+    let samples_per_ch: i32 = (pcm16.len() / bytes_per_sample_frame).to_i32()
+    let out_len: u64 = enc.out_buf.len()
+    let n: i32 = LinuxNative.opus_encode(
+        enc.handle,
+        pcm16,
+        samples_per_ch,
+        mut enc.out_buf.items.slice_mut(0, out_len),
+        out_len.to_i32(),
+    )
+    if (n <= 0) {
+        fail .EncodeFailed { code: n, detail: "v8-audio: opus_encode failed" }
+    }
+    EncodedAudioPayload {
+        codec: AUDIO_CODEC_OPUS,
+        data: enc.out_buf.slice(0, n.to_u64()),
+    }
+}
+
+pub fn DynamicOpusEncoder.close(move enc: DynamicOpusEncoder) needs { LinuxNative } {
+    let DynamicOpusEncoder { handle, sample_rate: _, channels: _, out_buf: _ } = move enc
+    LinuxNative.opus_close(handle)
+}
+
+pub linear struct AudioCaptureSource {
+    priv backend: str,
+    priv child: std.sys.IoChild,
+}
+
+fn spawn_capture_process(program: str, move args: Vec<str>) -> Result<std.sys.IoChild, std.sys.IoError> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.Command {
+        program: program.clone(),
+        args: args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    }
+}
+
+pub fn open_audio_capture(opts: AudioCaptureOptions) -> AudioCaptureSource needs { std.sys.Process } fails { CaptureLinuxError } {
+    if (!opts.enabled) {
+        fail .NativeUnavailable { detail: "v8-audio: audio capture disabled" }
+    }
+    let sr: u32 = if (opts.sample_rate == 0) { AUDIO_DEFAULT_SAMPLE_RATE } else { opts.sample_rate }
+    let ch: u8 = if (opts.channels == 0) { AUDIO_DEFAULT_CHANNELS } else { opts.channels }
+    let fm: u8 = if (opts.frame_ms == 0) { AUDIO_DEFAULT_FRAME_MS } else { opts.frame_ms }
+
+    let pw_cfg: str = std.text.ascii_lower_str(opts.pw_cat_path.trim())
+    if (pw_cfg != "none") {
+        let pw_bin: str = if (opts.pw_cat_path.trim().is_empty()) { "pw-cat" } else { opts.pw_cat_path.trim() }
+        let dev: str = opts.device.trim()
+        let pw_args: Vec<str> = build_pw_cat_args(dev, sr, ch, fm)
+        if spawn_capture_process(pw_bin, move pw_args) is .Ok(child) {
+            let label: str = if (dev.is_empty()) { "pw-cat" } else { "pw-cat:$dev" }
+            return AudioCaptureSource { backend: label, child: move child }
+        }
+    }
+
+    let pa_cfg: str = std.text.ascii_lower_str(opts.parec_path.trim())
+    if (pa_cfg != "none") {
+        let pa_bin: str = if (opts.parec_path.trim().is_empty()) { "parec" } else { opts.parec_path.trim() }
+        let dev: str = if (opts.device.trim().is_empty()) { detect_default_monitor_device() } else { opts.device.trim() }
+        let pa_args: Vec<str> = build_parec_args(dev, sr, ch, fm)
+        if spawn_capture_process(pa_bin, move pa_args) is .Ok(child) {
+            let label: str = if (dev.is_empty()) { "parec" } else { "parec:$dev" }
+            return AudioCaptureSource { backend: label, child: move child }
+        }
+    }
+
+    fail .NativeUnavailable { detail: "v8-audio: neither pw-cat nor parec available" }
+}
+
+pub fn AudioCaptureSource.backend_name(src: AudioCaptureSource) -> str {
+    src.backend.clone()
+}
+
+pub fn AudioCaptureSource.read_frame(mut src: AudioCaptureSource, target_bytes: u64, timeout_ns: u64) -> Vec<u8> fails { CaptureLinuxError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target_bytes)
+    while (out.len() < target_bytes) {
+        let chunk: u64 = src.child.read_stdout_within(mut out, timeout_ns) catch {
+            std.sys.IoError { path, .. } => fail .IoFailed { detail: "audio read failed: $path" }
+        }
+        if (chunk == 0) {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn AudioCaptureSource.close(move src: AudioCaptureSource) needs { std.sys.Process } {
+    let AudioCaptureSource { backend: _, child } = move src
+    std.sys.IoChild.abort(move child)
+}

@@ -1,0 +1,368 @@
+namespace rhage_capture_linux;
+
+pub const UINPUT_HI_RES_PER_DETENT: i32 = 120
+pub const UINPUT_HI_RES_PER_PX: f64 = 1.2
+pub const MAX_WHEEL_PIXELS_PER_EVENT: f64 = 4000.0
+pub const WHEEL_FALLBACK_STEP_PX: f64 = 12.0
+pub const WHEEL_FALLBACK_FRESH_MIN_PX: f64 = 4.0
+pub const WHEEL_FALLBACK_RESET_IDLE_NS: u64 = 250000000
+pub const WHEEL_FALLBACK_FRESH_IDLE_NS: u64 = 100000000
+pub const HI_RES_IDLE_RESET_NS: u64 = 500000000
+
+@derive(std.Eq, std.Show, Copy)
+pub struct HiResWheelDelta {
+    pub hi_x: i32,
+    pub low_x: i32,
+    pub hi_y: i32,
+    pub low_y: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct WheelStepDelta {
+    pub steps_x: i32,
+    pub steps_y: i32,
+}
+
+pub fn clamp_wheel_px(v: f64) -> f64 {
+    if (std.f64.is_nan(v) || std.f64.is_infinite(v)) {
+        return 0.0
+    }
+    if (v > MAX_WHEEL_PIXELS_PER_EVENT) {
+        return MAX_WHEEL_PIXELS_PER_EVENT
+    }
+    if (v < -MAX_WHEEL_PIXELS_PER_EVENT) {
+        return -MAX_WHEEL_PIXELS_PER_EVENT
+    }
+    v
+}
+
+pub fn clamp_norm_coord(v: f64) -> f64 {
+    if (std.f64.is_nan(v) || std.f64.is_infinite(v)) {
+        return 0.0
+    }
+    if (v < 0.0) {
+        return 0.0
+    }
+    if (v > 1.0) {
+        return 1.0
+    }
+    v
+}
+
+fn round_f64_to_i32(x: f64) -> i32 {
+    if (x >= 0.0) {
+        (x + 0.5).to_i32()
+    } else {
+        (x - 0.5).to_i32()
+    }
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if (x < 0.0) { -x } else { x }
+}
+
+pub struct HiResWheelAccumulator {
+    priv rem_hi_x: f64,
+    priv rem_hi_y: f64,
+    priv detent_acc_x: i32,
+    priv detent_acc_y: i32,
+    priv has_last: bool,
+    priv last_ns: u64,
+}
+
+pub fn new_hi_res_wheel_accumulator() -> HiResWheelAccumulator {
+    HiResWheelAccumulator {
+        rem_hi_x: 0.0,
+        rem_hi_y: 0.0,
+        detent_acc_x: 0,
+        detent_acc_y: 0,
+        has_last: false,
+        last_ns: 0,
+    }
+}
+
+pub fn HiResWheelAccumulator.step(
+    mut a: HiResWheelAccumulator,
+    dx_px_in: f64,
+    dy_px_in: f64,
+    now_ns: u64,
+) -> HiResWheelDelta {
+    let dx_px: f64 = clamp_wheel_px(dx_px_in)
+    let dy_px: f64 = clamp_wheel_px(dy_px_in)
+    if (dx_px == 0.0 && dy_px == 0.0) {
+        return HiResWheelDelta { hi_x: 0, low_x: 0, hi_y: 0, low_y: 0 }
+    }
+    if (a.has_last && now_ns >= a.last_ns && (now_ns - a.last_ns) > HI_RES_IDLE_RESET_NS) {
+        a.rem_hi_x = 0.0
+        a.rem_hi_y = 0.0
+        a.detent_acc_x = 0
+        a.detent_acc_y = 0
+    }
+    a.has_last = true
+    a.last_ns = now_ns
+
+    let hi_y: i32 = 0
+    let low_y: i32 = 0
+    if (dy_px != 0.0) {
+        let scaled_y: f64 = -dy_px * UINPUT_HI_RES_PER_PX + a.rem_hi_y
+        hi_y = round_f64_to_i32(scaled_y)
+        a.rem_hi_y = scaled_y - hi_y.to_f64()
+        if (hi_y != 0) {
+            a.detent_acc_y += hi_y
+            low_y = a.detent_acc_y / UINPUT_HI_RES_PER_DETENT
+            a.detent_acc_y -= low_y * UINPUT_HI_RES_PER_DETENT
+        }
+    }
+
+    let hi_x: i32 = 0
+    let low_x: i32 = 0
+    if (dx_px != 0.0) {
+        let scaled_x: f64 = dx_px * UINPUT_HI_RES_PER_PX + a.rem_hi_x
+        hi_x = round_f64_to_i32(scaled_x)
+        a.rem_hi_x = scaled_x - hi_x.to_f64()
+        if (hi_x != 0) {
+            a.detent_acc_x += hi_x
+            low_x = a.detent_acc_x / UINPUT_HI_RES_PER_DETENT
+            a.detent_acc_x -= low_x * UINPUT_HI_RES_PER_DETENT
+        }
+    }
+
+    HiResWheelDelta {
+        hi_x: hi_x,
+        low_x: low_x,
+        hi_y: hi_y,
+        low_y: low_y,
+    }
+}
+
+pub struct FallbackWheelAccumulator {
+    priv rem_x: f64,
+    priv rem_y: f64,
+    priv last_dir_x: i32,
+    priv last_dir_y: i32,
+    priv has_last: bool,
+    priv last_ns: u64,
+}
+
+pub fn new_fallback_wheel_accumulator() -> FallbackWheelAccumulator {
+    FallbackWheelAccumulator {
+        rem_x: 0.0,
+        rem_y: 0.0,
+        last_dir_x: 0,
+        last_dir_y: 0,
+        has_last: false,
+        last_ns: 0,
+    }
+}
+
+pub fn FallbackWheelAccumulator.step(
+    mut f: FallbackWheelAccumulator,
+    dx_px_in: f64,
+    dy_px_in: f64,
+    now_ns: u64,
+) -> WheelStepDelta {
+    let dx_px: f64 = clamp_wheel_px(dx_px_in)
+    let dy_px: f64 = clamp_wheel_px(dy_px_in)
+    if (dx_px == 0.0 && dy_px == 0.0) {
+        return WheelStepDelta { steps_x: 0, steps_y: 0 }
+    }
+
+    let elapsed_ns: u64 = if (f.has_last && now_ns >= f.last_ns) {
+        now_ns - f.last_ns
+    } else {
+        std.u64.MAX
+    }
+    if (elapsed_ns > WHEEL_FALLBACK_RESET_IDLE_NS) {
+        f.rem_x = 0.0
+        f.rem_y = 0.0
+        f.last_dir_x = 0
+        f.last_dir_y = 0
+    }
+
+    let reversed_x: bool = false
+    let reversed_y: bool = false
+    if (dx_px != 0.0) {
+        let dir_x: i32 = if (dx_px < 0.0) { -1 } else { 1 }
+        if (f.last_dir_x != 0 && dir_x != f.last_dir_x) {
+            f.rem_x = 0.0
+            reversed_x = true
+        }
+        f.last_dir_x = dir_x
+    }
+    if (dy_px != 0.0) {
+        let dir_y: i32 = if (dy_px < 0.0) { -1 } else { 1 }
+        if (f.last_dir_y != 0 && dir_y != f.last_dir_y) {
+            f.rem_y = 0.0
+            reversed_y = true
+        }
+        f.last_dir_y = dir_y
+    }
+
+    let is_fresh: bool = elapsed_ns > WHEEL_FALLBACK_FRESH_IDLE_NS
+    f.has_last = true
+    f.last_ns = now_ns
+
+    f.rem_x += dx_px
+    f.rem_y += dy_px
+
+    let steps_y: i32 = (f.rem_y / WHEEL_FALLBACK_STEP_PX).to_i32()
+    if ((is_fresh || reversed_y) && steps_y == 0 && abs_f64(f.rem_y) >= WHEEL_FALLBACK_FRESH_MIN_PX) {
+        steps_y = if (f.rem_y > 0.0) { 1 } else { -1 }
+        f.rem_y = 0.0
+    } else if (steps_y != 0) {
+        f.rem_y -= steps_y.to_f64() * WHEEL_FALLBACK_STEP_PX
+    }
+
+    let steps_x: i32 = (f.rem_x / WHEEL_FALLBACK_STEP_PX).to_i32()
+    if ((is_fresh || reversed_x) && steps_x == 0 && abs_f64(f.rem_x) >= WHEEL_FALLBACK_FRESH_MIN_PX) {
+        steps_x = if (f.rem_x > 0.0) { 1 } else { -1 }
+        f.rem_x = 0.0
+    } else if (steps_x != 0) {
+        f.rem_x -= steps_x.to_f64() * WHEEL_FALLBACK_STEP_PX
+    }
+
+    WheelStepDelta { steps_x: steps_x, steps_y: steps_y }
+}
+
+pub linear struct LinuxInputInjector {
+    priv x11: Option<InputCtxHandle>,
+    priv uinput: Option<UInputCtxHandle>,
+    priv uinput_failed: bool,
+    priv hi_res_acc: HiResWheelAccumulator,
+    priv fallback_acc: FallbackWheelAccumulator,
+}
+
+fn check_uinput_support(display: str) -> bool needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let c_disp: std.ffi.CStr = std.ffi.CStr.from_str(display) catch {
+            std.Malformed { .. } => return false
+        }
+        LinuxNative.uinput_display_supports(c_disp) != 0
+    }
+}
+
+pub fn open_input_injector(display: str, width: i32, height: i32) -> LinuxInputInjector needs { LinuxNative } fails { CaptureLinuxError } {
+    let x11_opt: Option<InputCtxHandle> = provide { std.mem.Arena } {
+        let c_disp: std.ffi.CStr = cstr_of(display)?
+        LinuxNative.input_open(c_disp, width, height)
+    }
+    let .Some(x11) = x11_opt else {
+        fail .NativeUnavailable { detail: "XTest input injector unavailable on this host" }
+    }
+    let supports_uinput: bool = check_uinput_support(display)
+    let uinput_opt: Option<UInputCtxHandle> = if (supports_uinput) {
+        LinuxNative.uinput_open()
+    } else {
+        .None
+    }
+    LinuxInputInjector {
+        x11: .Some(x11),
+        uinput: uinput_opt,
+        uinput_failed: false,
+        hi_res_acc: new_hi_res_wheel_accumulator(),
+        fallback_acc: new_fallback_wheel_accumulator(),
+    }
+}
+
+pub fn LinuxInputInjector.smooth_scroll_mode(inj: LinuxInputInjector) -> str {
+    if (inj.uinput.is_some() && !inj.uinput_failed) { "uinput" } else { "xtest" }
+}
+
+pub fn LinuxInputInjector.set_size(inj: LinuxInputInjector, width: i32, height: i32) needs { LinuxNative } {
+    if inj.x11 is .Some(ctx) {
+        LinuxNative.input_set_size(ctx, width, height)
+    }
+}
+
+pub fn LinuxInputInjector.move_to(inj: LinuxInputInjector, nx: f64, ny: f64) needs { LinuxNative } {
+    if inj.x11 is .Some(ctx) {
+        let _rc: i32 = LinuxNative.input_move(ctx, clamp_norm_coord(nx), clamp_norm_coord(ny))
+    }
+}
+
+pub fn LinuxInputInjector.button(inj: LinuxInputInjector, button: u8, down: bool, nx: f64, ny: f64) needs { LinuxNative } {
+    if inj.x11 is .Some(ctx) {
+        let _rc: i32 = LinuxNative.input_button(
+            ctx,
+            button,
+            if (down) { 1 } else { 0 },
+            clamp_norm_coord(nx),
+            clamp_norm_coord(ny),
+        )
+    }
+}
+
+pub fn LinuxInputInjector.wheel(inj: LinuxInputInjector, dx: i32, dy: i32) needs { LinuxNative } {
+    inj.wheel_at(false, 0.0, 0.0, dx, dy)
+}
+
+pub fn LinuxInputInjector.wheel_at(inj: LinuxInputInjector, has_pos: bool, nx: f64, ny: f64, dx: i32, dy: i32) needs { LinuxNative } {
+    if inj.x11 is .Some(ctx) {
+        let _rc: i32 = LinuxNative.input_wheel(
+            ctx,
+            if (has_pos) { 1 } else { 0 },
+            clamp_norm_coord(nx),
+            clamp_norm_coord(ny),
+            dx,
+            dy,
+        )
+    }
+}
+
+pub fn LinuxInputInjector.wheel_pixels(
+    mut inj: LinuxInputInjector,
+    has_pos: bool,
+    nx: f64,
+    ny: f64,
+    dx_px_in: f64,
+    dy_px_in: f64,
+    now_ns: u64,
+) needs { LinuxNative } {
+    let dx_px: f64 = clamp_wheel_px(dx_px_in)
+    let dy_px: f64 = clamp_wheel_px(dy_px_in)
+    if (dx_px == 0.0 && dy_px == 0.0) {
+        return
+    }
+    if (has_pos) {
+        inj.move_to(nx, ny)
+    }
+    if (!inj.uinput_failed) {
+        if inj.uinput is .Some(ui) {
+            let d: HiResWheelDelta = inj.hi_res_acc.step(dx_px, dy_px, now_ns)
+            if (d.hi_x == 0 && d.low_x == 0 && d.hi_y == 0 && d.low_y == 0) {
+                return
+            }
+            let rc: i32 = LinuxNative.uinput_emit_wheel(ui, d.hi_x, d.low_x, d.hi_y, d.low_y)
+            if (rc == 0) {
+                return
+            }
+            inj.uinput_failed = true
+        }
+    }
+    let steps: WheelStepDelta = inj.fallback_acc.step(dx_px, dy_px, now_ns)
+    if (steps.steps_x != 0 || steps.steps_y != 0) {
+        inj.wheel_at(false, 0.0, 0.0, steps.steps_x, steps.steps_y)
+    }
+}
+
+pub fn LinuxInputInjector.key(inj: LinuxInputInjector, keysym: u32, down: bool) needs { LinuxNative } {
+    if inj.x11 is .Some(ctx) {
+        let _rc: i32 = LinuxNative.input_key(ctx, keysym, if (down) { 1 } else { 0 })
+    }
+}
+
+pub fn LinuxInputInjector.release_all(inj: LinuxInputInjector) needs { LinuxNative } {
+    if inj.x11 is .Some(ctx) {
+        let _rc: i32 = LinuxNative.input_release_all(ctx)
+    }
+}
+
+pub fn LinuxInputInjector.close(move inj: LinuxInputInjector) needs { LinuxNative } {
+    let LinuxInputInjector { x11, uinput, .. } = move inj
+    if uinput is .Some(ui) {
+        LinuxNative.uinput_close(ui)
+    }
+    if x11 is .Some(ctx) {
+        LinuxNative.input_close(ctx)
+    }
+}

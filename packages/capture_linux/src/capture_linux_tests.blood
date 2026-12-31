@@ -1,0 +1,425 @@
+namespace rhage_capture_linux;
+
+fn mk_caps(is_linux: bool, nv_avail: bool, va_avail: bool, va_hevc_444: bool, pw_avail: bool) -> GpuCapabilities {
+    let caps_list: Vec<CaptureBackendInfo> = Vec.new()
+    caps_list.push(CaptureBackendInfo {
+        name: "pipewire-dmabuf",
+        available: pw_avail,
+        zero_copy: true,
+        detail: "test",
+    })
+    caps_list.push(CaptureBackendInfo {
+        name: "x11-shm",
+        available: is_linux,
+        zero_copy: false,
+        detail: "test",
+    })
+    let enc_list: Vec<EncoderBackendInfo> = Vec.new()
+    enc_list.push(EncoderBackendInfo {
+        name: "nvenc",
+        available: nv_avail,
+        hardware: true,
+        zero_copy_dmabuf: nv_avail,
+        supports_h264: nv_avail,
+        supports_h264_444: nv_avail,
+        supports_hevc: nv_avail,
+        supports_hevc_444: nv_avail,
+        device_path: if (nv_avail) { "/dev/nvidia0" } else { "" },
+        library_path: "libnvidia-encode.so.1",
+        detail: "test",
+    })
+    enc_list.push(EncoderBackendInfo {
+        name: "vaapi",
+        available: va_avail,
+        hardware: true,
+        zero_copy_dmabuf: va_avail,
+        supports_h264: va_avail,
+        supports_h264_444: false,
+        supports_hevc: va_avail,
+        supports_hevc_444: va_hevc_444,
+        device_path: if (va_avail) { "/dev/dri/renderD128" } else { "" },
+        library_path: "libva.so.2",
+        detail: "test",
+    })
+    enc_list.push(EncoderBackendInfo {
+        name: "libx264-444",
+        available: is_linux,
+        hardware: false,
+        zero_copy_dmabuf: false,
+        supports_h264: is_linux,
+        supports_h264_444: is_linux,
+        supports_hevc: false,
+        supports_hevc_444: false,
+        device_path: "",
+        library_path: "libx264",
+        detail: "test",
+    })
+    let pref_cap: str = if (pw_avail) { "pipewire-dmabuf" } else { "x11-shm" }
+    let pref_enc: str = if (nv_avail) { "nvenc" } else if (va_avail) { "vaapi" } else { "libx264-444" }
+    let rec_codec: str = if (nv_avail || va_avail) { "hevc" } else { "h264" }
+    let rec_chroma: str = if (nv_avail || va_hevc_444 || !va_avail) { CHROMA_444 } else { CHROMA_420 }
+    GpuCapabilities {
+        is_linux: is_linux,
+        session_type: if (pw_avail) { "wayland" } else { "x11" },
+        capture_backends: caps_list,
+        encoder_backends: enc_list,
+        drm_render_nodes: Vec.new(),
+        preferred_capture: pref_cap,
+        preferred_encoder: pref_enc,
+        recommended_codec: rec_codec,
+        recommended_chroma: rec_chroma,
+        zero_copy_ready: pw_avail && (nv_avail || va_avail),
+    }
+}
+
+test "capture crf q4 roundtrip and clamps" {
+    assert encode_crf_q4(18.0) == 288
+    assert decode_crf_q4(288) == 18.0
+    assert encode_crf_q4(10.0) == 160
+    assert decode_crf_q4(160) == 10.0
+    assert encode_crf_q4(0.0) == 0
+    assert encode_crf_q4(-5.0) == 0
+    assert encode_crf_q4(std.f64.NAN.to_f32()) == 0
+}
+
+test "capture adaptive crf and roi zones" {
+    let low: AdaptiveCrf = compute_adaptive_crf(18.0, 12.0, 0.0)
+    assert low.use_roi
+    assert low.crf == 18.0
+
+    let mid: AdaptiveCrf = compute_adaptive_crf(18.0, 42.5, 0.0)
+    assert !mid.use_roi
+    assert mid.crf > 20.0 && mid.crf < 21.0
+
+    let high: AdaptiveCrf = compute_adaptive_crf(18.0, 80.0, 2.0)
+    assert !high.use_roi
+    assert high.crf == 25.0
+
+    let clamped: AdaptiveCrf = compute_adaptive_crf(48.0, 90.0, 10.0)
+    assert clamped.crf == 51.0
+}
+
+test "capture clamp resize dimensions and flow bitrate" {
+    let small: Dimensions = clamp_resize_dimensions(100, 50)
+    assert small.width == 320 && small.height == 240
+    let odd: Dimensions = clamp_resize_dimensions(1281, 721)
+    assert odd.width == 1280 && odd.height == 720
+    let huge: Dimensions = clamp_resize_dimensions(9999, 9999)
+    assert huge.width == 3840 && huge.height == 2160
+
+    assert compute_flow_bitrate_kbps(8000, 0.0) == 8000
+    let reduced: i32 = compute_flow_bitrate_kbps(8000, 9.0)
+    assert reduced == 4000
+    let floor_rate: i32 = compute_flow_bitrate_kbps(8000, 100.0)
+    assert floor_rate == 2000
+    let tiny_floor: i32 = compute_flow_bitrate_kbps(1000, 100.0)
+    assert tiny_floor == 500
+}
+
+test "capture wire 0x06 header roundtrip and errors" {
+    let flags: u8 = build_v8_flags(true, false, true, false)
+    assert flags == 0x05
+    let hdr: V8FrameHeader = V8FrameHeader {
+        magic: WIRE_MAGIC_V8,
+        flags: build_v8_flags(false, true, true, false),
+        width: 1920,
+        height: 1080,
+        epoch: 7,
+        frame_id: 42,
+        server_pts_us: 123456789,
+        grab_conv_us: 320,
+        enc_us: 1470,
+        crf_q4: encode_crf_q4(PAINTOVER_CRF),
+    }
+    let payload: Vec<u8> = [0, 0, 0, 1, 0x65]
+    let pkt: Vec<u8> = encode_v8_frame(hdr, payload)
+    assert pkt.len() == WIRE_HEADER_LEN_V8 + 5
+    let dec: V8FrameHeader = decode_v8_header(pkt) catch {
+        _ => { assert false; return }
+    }
+    assert dec.magic == 0x06
+    assert dec.flags == 0x06
+    assert dec.width == 1920
+    assert dec.height == 1080
+    assert dec.epoch == 7
+    assert dec.frame_id == 42
+    assert dec.server_pts_us == 123456789
+    assert dec.grab_conv_us == 320
+    assert dec.enc_us == 1470
+    assert dec.crf_q4 == 160
+
+    let bad_len: Result<V8FrameHeader, CaptureLinuxError> = try { decode_v8_header([0x06, 0x00])? }
+    assert bad_len.is_err()
+    let bad_magic: Vec<u8> = Vec.filled(WIRE_HEADER_LEN_V8, 0)
+    let bad_m: Result<V8FrameHeader, CaptureLinuxError> = try { decode_v8_header(bad_magic)? }
+    assert bad_m.is_err()
+}
+
+test "capture backend selection matrix" {
+    assert drm_vendor_name("0x10DE") == "NVIDIA"
+    assert drm_vendor_name("0x8086") == "Intel"
+    assert drm_vendor_name("0x1002") == "AMD"
+    assert drm_vendor_name("") == "unknown"
+    assert detect_linux_session_type("", "wayland-0", "") == "wayland"
+    assert detect_linux_session_type("", "", ":99") == "x11"
+    assert detect_linux_session_type("", "", "") == "headless"
+
+    let s1: LinuxBackendSelection = select_linux_backend_from_caps(mk_caps(true, true, true, true, true), "auto", "auto")
+    assert s1.encoder == "nvenc" && s1.capture == "pipewire" && s1.zero_copy && s1.hardware && !s1.fallback
+    assert s1.codec == "hevc" && s1.chroma == "444"
+
+    let s2: LinuxBackendSelection = select_linux_backend_from_caps(mk_caps(true, false, true, false, false), "auto", "auto")
+    assert s2.encoder == "vaapi" && s2.capture == "x11" && !s2.zero_copy && s2.hardware
+    assert s2.codec == "hevc" && s2.chroma == "420"
+    assert s2.drm_render_node == "/dev/dri/renderD128"
+
+    let s3: LinuxBackendSelection = select_linux_backend_from_caps(mk_caps(true, false, false, false, false), "nvenc", "pipewire")
+    assert s3.encoder == "x264" && s3.capture == "x11" && s3.fallback && !s3.hardware
+    assert encoder_backend_name(s3) == "libx264-444"
+    assert capture_backend_name(s3) == "x11-shm"
+
+    let s4: LinuxBackendSelection = select_linux_backend_from_caps(mk_caps(true, true, true, true, true), "bogus", "bogus")
+    assert s4.encoder == "x264" && s4.capture == "x11" && s4.fallback
+}
+
+test "capture native stubs fail cleanly on macos" {
+    provide { LinuxNative } {
+        let cfg: V8EngineConfig = V8EngineConfig {
+            display: ":99",
+            width: 640,
+            height: 360,
+            fps: 60,
+            preset: DEFAULT_PRESET,
+            base_crf: DEFAULT_BASE_CRF,
+            max_kbps: DEFAULT_MAX_KBPS,
+            intra_refresh: false,
+            chroma_444: true,
+        }
+        let eng_res: Result<V8CaptureEngine, CaptureLinuxError> = try { open_v8_engine(cfg)? }
+        match (eng_res) {
+            .Ok(eng) => {
+                eng.close()
+                assert LinuxNative.platform_is_linux() != 0
+            },
+            .Err(.NativeUnavailable { .. }) => assert LinuxNative.platform_is_linux() == 0,
+            .Err(_) => assert false,
+        }
+        assert nvenc_probe_version().is_none() || LinuxNative.platform_is_linux() != 0
+        assert !pipewire_probe_available() || LinuxNative.platform_is_linux() != 0
+        assert !vaapi_probe_node("/dev/dri/renderD128") || LinuxNative.platform_is_linux() != 0
+    }
+}
+
+test "input wheel accumulators and coord clamping" {
+    assert clamp_norm_coord(-0.5) == 0.0
+    assert clamp_norm_coord(1.5) == 1.0
+    assert clamp_norm_coord(std.f64.NAN) == 0.0
+    assert clamp_wheel_px(9000.0) == 4000.0
+    assert clamp_wheel_px(-9000.0) == -4000.0
+    assert clamp_wheel_px(std.f64.INFINITY) == 0.0
+
+    let hi: HiResWheelAccumulator = new_hi_res_wheel_accumulator()
+    let d1: HiResWheelDelta = hi.step(0.0, 50.0, 1000000000)
+    assert d1.hi_y == -60 && d1.low_y == 0
+    let d2: HiResWheelDelta = hi.step(0.0, 50.0, 1010000000)
+    assert d2.hi_y == -60 && d2.low_y == -1
+    let d3: HiResWheelDelta = hi.step(100.0, 0.0, 1600000000)
+    assert d3.hi_x == 120 && d3.low_x == 1
+
+    let fb: FallbackWheelAccumulator = new_fallback_wheel_accumulator()
+    let s1: WheelStepDelta = fb.step(0.0, 5.0, 1000000000)
+    assert s1.steps_y == 1
+    let s2: WheelStepDelta = fb.step(0.0, 6.0, 1020000000)
+    assert s2.steps_y == 0
+    let s3: WheelStepDelta = fb.step(0.0, 6.0, 1040000000)
+    assert s3.steps_y == 1
+    let s4: WheelStepDelta = fb.step(0.0, -5.0, 1060000000)
+    assert s4.steps_y == -1
+
+    provide { LinuxNative } {
+        let inj_res: Result<LinuxInputInjector, CaptureLinuxError> = try { open_input_injector(":99", 1280, 720)? }
+        match (inj_res) {
+            .Ok(inj) => {
+                inj.release_all()
+                inj.close()
+                assert LinuxNative.platform_is_linux() != 0
+            },
+            .Err(.NativeUnavailable { .. }) => assert LinuxNative.platform_is_linux() == 0,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "cursor fnv1a, unpremultiply, wire 0x09, and dedup" {
+    let empty_hash: u32 = hash_cursor_rgba([])
+    assert empty_hash == 2166136261
+    let foobar_hash: u32 = hash_cursor_rgba(std.bytes.of_str("foobar"))
+    assert foobar_hash == 0xbf9cf968
+
+    let rgba: Vec<u8> = unpremultiply_argb_to_rgba([0x00ff8040, 0x80402010, 0xff112233])
+    assert rgba.len() == 12
+    assert rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 0
+    assert rgba[4] == 128 && rgba[5] == 64 && rgba[6] == 32 && rgba[7] == 128
+    assert rgba[8] == 0x11 && rgba[9] == 0x22 && rgba[10] == 0x33 && rgba[11] == 0xff
+
+    let px: Vec<u8> = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+    let dedup: CursorDeduplicator = new_cursor_deduplicator()
+    let r1: CursorDedupResult = dedup.encode_if_changed(1, 0, 2, 2, px) catch {
+        _ => { assert false; return }
+    }
+    assert r1.changed && r1.packet.is_some()
+    let r2: CursorDedupResult = dedup.encode_if_changed(1, 0, 2, 2, px) catch {
+        _ => { assert false; return }
+    }
+    assert !r2.changed && r2.packet.is_none()
+    let r3: CursorDedupResult = dedup.encode_if_changed(0, 0, 2, 2, px) catch {
+        _ => { assert false; return }
+    }
+    assert r3.changed && r3.packet.is_some()
+    let st: CursorDedupStats = dedup.stats()
+    assert st.sent == 2 && st.deduped == 1
+
+    if r1.packet is .Some(pkt) {
+        let dec: CursorFrame = decode_cursor_frame(pkt) catch {
+            _ => { assert false; return }
+        }
+        assert dec.hot_x == 1 && dec.hot_y == 0 && dec.width == 2 && dec.height == 2
+        assert dec.hash == r1.hash && dec.rgba.len() == 16
+    }
+
+    let bad_geo: Result<Vec<u8>, CaptureLinuxError> = try {
+        encode_cursor_frame(CursorFrame { hot_x: 2, hot_y: 0, width: 2, height: 2, hash: 0, rgba: px })?
+    }
+    assert bad_geo.is_err()
+
+    provide { LinuxNative } {
+        let plane: CursorPlane = open_cursor_plane(":99", true)
+        assert !plane.available() || LinuxNative.platform_is_linux() != 0
+        let polled: Option<Vec<u8>> = plane.poll() catch {
+            _ => {
+                plane.close()
+                assert false
+                return
+            }
+        }
+        if (LinuxNative.platform_is_linux() == 0) {
+            assert polled.is_none()
+        }
+        plane.close()
+    }
+}
+
+test "clipboard helpers and resize parsers" {
+    let base: Vec<str> = ["PATH=/usr/bin", "DISPLAY=:0", "HOME=/root"]
+    let updated: Vec<str> = env_with_display(base, ":99")
+    assert updated.len() == 3
+    assert updated[0] == "PATH=/usr/bin"
+    assert updated[1] == "HOME=/root"
+    assert updated[2] == "DISPLAY=:99"
+
+    assert truncate_clipboard_utf8("hello", 10) == "hello"
+    assert truncate_clipboard_utf8("héllo", 2) == "h"
+
+    let xrandr_sample: str = "Screen 0: minimum 8 x 8, current 1920 x 1080\nHDMI-1 connected 1280x720+0+0\n   1280x720      60.00*\neDP-1 connected primary 1920x1080+0+0\n   1920x1080     60.00*+\n   1600x900      60.00\n"
+    let q: XrandrQuery = parse_xrandr_query(xrandr_sample)
+    assert q.primary_output == "eDP-1"
+    assert q.modes.contains("1920x1080")
+    assert q.modes.contains("1600x900")
+    assert !q.modes.contains("1280x720")
+
+    let cvt_sample: str = "# 1920x1080 59.96 Hz (CVT 2.07M9) hsync: 67.16 kHz; pclk: 173.00 MHz\nModeline \"1920x1080_60.00\"  173.00  1920 2048 2248 2576  1080 1083 1088 1120 -hsync +vsync\n"
+    let ml_opt: Option<Modeline> = parse_modeline(cvt_sample)
+    let .Some(ml) = ml_opt else { assert false; return }
+    assert ml.name == "1920x1080_60.00"
+    assert ml.timing_args.len() == 11
+    assert ml.timing_args[0] == "173.00"
+}
+
+test "audio wire 0x04 headers and cli args" {
+    let hdr: AudioFrameHeader = AudioFrameHeader {
+        magic: AUDIO_WIRE_MAGIC,
+        codec: AUDIO_CODEC_OPUS,
+        channels: AUDIO_DEFAULT_CHANNELS,
+        frame_ms: AUDIO_DEFAULT_FRAME_MS,
+        sample_rate: AUDIO_DEFAULT_SAMPLE_RATE,
+        seq: 19,
+        server_pts_us: 987654321,
+    }
+    let pkt: Vec<u8> = encode_audio_frame(hdr, [1, 2, 3, 4])
+    assert pkt.len() == AUDIO_WIRE_HEADER_LEN + 4
+    let dec: AudioFrameHeader = decode_audio_header(pkt) catch {
+        _ => { assert false; return }
+    }
+    assert dec == hdr
+
+    let pw_args: Vec<str> = build_pw_cat_args("sink.0", 48000, 2, 20)
+    assert pw_args[0] == "--record"
+    assert pw_args[pw_args.len() - 1] == "-"
+    let pa_args: Vec<str> = build_parec_args("sink.0.monitor", 48000, 2, 20)
+    assert pa_args[0] == "--format=s16le"
+    assert normalize_monitor_sink_name("alsa_output.pci") == "alsa_output.pci.monitor"
+    assert normalize_monitor_sink_name("alsa_output.pci.monitor") == "alsa_output.pci.monitor"
+    assert normalize_monitor_sink_name("@DEFAULT_SINK@") == ""
+
+    provide { LinuxNative } {
+        let opus_res: Result<DynamicOpusEncoder, CaptureLinuxError> = try { try_open_opus_encoder(48000, 2, 96000)? }
+        match (opus_res) {
+            .Ok(enc) => {
+                enc.close()
+                assert LinuxNative.platform_is_linux() != 0
+            },
+            .Err(.NativeUnavailable { .. }) => assert LinuxNative.platform_is_linux() == 0,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "telemetry proc stat parser and cpu tracker" {
+    let sample: str = "42 (rhage (capture)) S 1 42 42 0 -1 4194304 100 0 0 0 150 50 0 0 20 0 4 0 12345"
+    let .Some(sec) = parse_proc_stat_cpu_sec(sample) else {
+        assert false
+        return
+    }
+    assert sec == 2.0
+    assert parse_proc_stat_cpu_sec("corrupt").is_none()
+
+    let tr: ProcCpuTracker = new_proc_cpu_tracker()
+    assert tr.sample_with_value(1.0, 1000000000) == 0.0
+    assert tr.sample_with_value(1.5, 1100000000) == 0.0
+    let pct: f64 = tr.sample_with_value(1.5, 2000000000)
+    assert pct > 49.9 && pct < 50.1
+    let clamp_pct: f64 = tr.sample_with_value(1.0, 3000000000)
+    assert clamp_pct == 0.0
+
+    provide { LinuxNative } {
+        if (LinuxNative.platform_is_linux() == 0) {
+            assert !apply_socket_qos(-1)
+        }
+    }
+}
+
+test "doctor checks and udp bind" {
+    let skip_chk: DoctorCheck = format_gpu_doctor_check(mk_caps(false, false, false, false, false))
+    assert skip_chk.status == "skip"
+    let hw_chk: DoctorCheck = format_gpu_doctor_check(mk_caps(true, true, false, false, true))
+    assert hw_chk.status == "ok" && hw_chk.detail.contains("zero-copy")
+    let sw_chk: DoctorCheck = format_gpu_doctor_check(mk_caps(true, false, false, false, false))
+    assert sw_chk.status == "warn" && sw_chk.detail.contains("software fallback")
+
+    provide { LinuxNative, std.sys.Net.Live } {
+        let x11_checks: Vec<DoctorCheck> = check_x11_extensions(":99")
+        assert x11_checks.len() == 2
+        if (LinuxNative.platform_is_linux() == 0) {
+            assert x11_checks[0].status == "skip"
+        }
+        let opus_chk: DoctorCheck = check_libopus()
+        if (LinuxNative.platform_is_linux() == 0) {
+            assert opus_chk.status == "skip"
+        }
+        let udp_chk: DoctorCheck = check_udp_bind("127.0.0.1:4433")
+        assert udp_chk.status == "ok"
+        let table: str = format_doctor_table([skip_chk, opus_chk, udp_chk])
+        assert table.starts_with("CHECK\tSTATUS\tDETAIL\n")
+        assert table.contains("udp-quic\tok")
+    }
+}

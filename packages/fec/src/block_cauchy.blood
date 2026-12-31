@@ -1,0 +1,393 @@
+namespace rhage_fec
+
+priv const GF_POLY: u64 = 0x11du64
+priv const GF_EXP: [u8; 512] = make_gf_exp()
+priv const GF_LOG: [u8; 256] = make_gf_log()
+
+pub const CAUCHY_BLOCK_MAX_SHARDS: u64 = 32u64
+pub const CAUCHY_BLOCK_MAX_PARITY: u64 = 16u64
+
+@derive(Copy, Eq)
+pub enum FecError {
+    Truncated
+    RankDeficient
+    BufferTooSmall
+    InvalidWindow
+    InvalidHeader
+    InvalidBlockIndex
+    MismatchedBlockCount
+    MismatchedShardGeometry
+    CapacityExceeded
+}
+
+priv fn make_gf_exp() -> [u8; 512] {
+    let t: [u8; 512] = [0u8; 512]
+    let x: u64 = 1u64
+    for i in 0u64..255u64 {
+        t[i] = x.to_u8()
+        t[i + 255u64] = x.to_u8()
+        x = x << 1u64
+        if (x & 0x100u64) != 0u64 { x = x ^ GF_POLY }
+    }
+    t[510u64] = t[0u64]
+    t[511u64] = t[1u64]
+    t
+}
+
+priv fn make_gf_log() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    let x: u64 = 1u64
+    for i in 0u64..255u64 {
+        t[x] = i.to_u8()
+        x = x << 1u64
+        if (x & 0x100u64) != 0u64 { x = x ^ GF_POLY }
+    }
+    t
+}
+
+/// Multiplies two elements in GF(2^8) modulo x^8 + x^4 + x^3 + x^2 + 1 (0x11d).
+@inline(always) @overflow(wrap)
+pub fn gf_mul(a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 { return 0u8 }
+    GF_EXP[GF_LOG[a.to_u64()].to_u64() + GF_LOG[b.to_u64()].to_u64()]
+}
+
+/// Computes the multiplicative inverse of a nonzero GF(2^8) element.
+@inline(always) @overflow(wrap)
+pub fn gf_inv(a: u8) -> u8 requires a != 0u8 {
+    GF_EXP[255u64 - GF_LOG[a.to_u64()].to_u64()]
+}
+
+/// Disjoint normalized Cauchy matrix coefficient matching pulse.fec.wasm bit-for-bit.
+/// Row 0 is identically 1 (pure XOR fast path); every square submatrix is MDS invertible.
+@inline(always) @overflow(wrap)
+pub fn cauchy_sliding_coeff(r: u32, c: u32) -> u8 {
+    let xj: u8 = (r & 63u32).to_u8()
+    if xj == 0u8 { return 1u8 }
+    let yi: u8 = (64u32 + (c % 192u32)).to_u8()
+    gf_mul(yi, gf_inv(xj ^ yi))
+}
+
+/// Returns ceil(data_len / k), or 0 when data_len == 0 or k == 0.
+@inline(always) @overflow(wrap)
+pub fn cauchy_block_shard_len(data_len: u64, k: u32) -> u64 {
+    if data_len == 0u64 || k == 0u32 { return 0u64 }
+    let ku: u64 = k.to_u64()
+    (data_len + ku - 1u64) / ku
+}
+
+@overflow(wrap)
+priv fn gf_xor_vec_simd(mut dst: [u8], src: [u8], len: u64)
+    requires len <= dst.len() && len <= src.len() && (len & 15u64) == 0u64
+{
+    let i: u64 = 0u64
+    while i < len {
+        let a: simd<u8, 16> = std.simd.u8x16.load(dst, i)
+        let b: simd<u8, 16> = std.simd.u8x16.load(src, i)
+        std.simd.u8x16.store(a ^ b, mut dst, i)
+        i += 16u64
+    }
+}
+
+@overflow(wrap)
+priv fn gf_mul_add_vec_simd(mut dst: [u8], src: [u8], coeff: u8, len: u64)
+    requires len <= dst.len() && len <= src.len() && (len & 15u64) == 0u64
+{
+    if coeff == 0u8 { return }
+    if coeff == 1u8 {
+        gf_xor_vec_simd(mut dst, src, len)
+        return
+    }
+    let lo_arr: [u8; 16] = [0u8; 16]
+    let hi_arr: [u8; 16] = [0u8; 16]
+    for n in 0u64..16u64 {
+        lo_arr[n] = gf_mul(coeff, n.to_u8())
+        hi_arr[n] = gf_mul(coeff, (n << 4u64).to_u8())
+    }
+    let lo_tbl: simd<u8, 16> = std.simd.u8x16.from_array(lo_arr)
+    let hi_tbl: simd<u8, 16> = std.simd.u8x16.from_array(hi_arr)
+    let mask_0f: simd<u8, 16> = std.simd.u8x16.splat(0x0fu8)
+    let shift_4: simd<u8, 16> = std.simd.u8x16.splat(4u8)
+    let i: u64 = 0u64
+    while i < len {
+        let v: simd<u8, 16> = std.simd.u8x16.load(src, i)
+        let prod: simd<u8, 16> = std.simd.u8x16.swizzle(lo_tbl, v & mask_0f)
+            ^ std.simd.u8x16.swizzle(hi_tbl, v >> shift_4)
+        let cur: simd<u8, 16> = std.simd.u8x16.load(dst, i)
+        std.simd.u8x16.store(cur ^ prod, mut dst, i)
+        i += 16u64
+    }
+}
+
+@overflow(wrap)
+priv fn gf_zero_vec_any(mut dst: [u8], len: u64)
+    requires len <= dst.len()
+{
+    let simd_len: u64 = len & 0xffff_ffff_ffff_fff0u64
+    let zvec: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0u64
+    while i < simd_len {
+        std.simd.u8x16.store(zvec, mut dst, i)
+        i += 16u64
+    }
+    while i < len {
+        dst[i] = 0u8
+        i += 1u64
+    }
+}
+
+/// XORs len bytes from src into dst using SIMD u8x16 with scalar tail handling.
+@overflow(wrap)
+pub fn gf_xor_vec_any(mut dst: [u8], src: [u8], len: u64)
+    requires len <= dst.len() && len <= src.len()
+{
+    let simd_len: u64 = len & 0xffff_ffff_ffff_fff0u64
+    if simd_len > 0u64 {
+        gf_xor_vec_simd(mut dst, src, simd_len)
+    }
+    let i: u64 = simd_len
+    while i < len {
+        dst[i] = dst[i] ^ src[i]
+        i += 1u64
+    }
+}
+
+/// Accumulates dst[i] ^= gf_mul(coeff, src[i]) using SIMD u8x16 nibble tables.
+@overflow(wrap)
+pub fn gf_mul_add_vec_any(mut dst: [u8], src: [u8], coeff: u8, len: u64)
+    requires len <= dst.len() && len <= src.len()
+{
+    if coeff == 0u8 { return }
+    if coeff == 1u8 {
+        gf_xor_vec_any(mut dst, src, len)
+        return
+    }
+    let simd_len: u64 = len & 0xffff_ffff_ffff_fff0u64
+    if simd_len > 0u64 {
+        gf_mul_add_vec_simd(mut dst, src, coeff, simd_len)
+    }
+    let i: u64 = simd_len
+    while i < len {
+        dst[i] = dst[i] ^ gf_mul(coeff, src[i])
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn cauchy_block_invert_small(a: [u8], e: u64, mut inv_out: [u8]) fails { FecError }
+    requires e >= 1u64 && e <= CAUCHY_BLOCK_MAX_PARITY && a.len() >= 256u64 && inv_out.len() >= 256u64
+{
+    let aug: [u8; 512] = [0u8; 512]
+    for r in 0u64..e {
+        let row_off: u64 = r * 32u64
+        for c in 0u64..e {
+            aug[row_off + c] = a[r * e + c]
+        }
+        aug[row_off + e + r] = 1u8
+    }
+    let width: u64 = 2u64 * e
+    for col in 0u64..e {
+        let piv: u64 = col
+        while piv < e && aug[piv * 32u64 + col] == 0u8 {
+            piv += 1u64
+        }
+        if piv == e { fail .RankDeficient }
+        if piv != col {
+            let col_off: u64 = col * 32u64
+            let piv_off: u64 = piv * 32u64
+            for j in 0u64..width {
+                let tmp: u8 = aug[col_off + j]
+                aug[col_off + j] = aug[piv_off + j]
+                aug[piv_off + j] = tmp
+            }
+        }
+        let col_off: u64 = col * 32u64
+        let inv_p: u8 = gf_inv(aug[col_off + col])
+        for j in 0u64..width {
+            aug[col_off + j] = gf_mul(aug[col_off + j], inv_p)
+        }
+        for r in 0u64..e {
+            if r != col {
+                let r_off: u64 = r * 32u64
+                let f: u8 = aug[r_off + col]
+                if f != 0u8 {
+                    for j in 0u64..width {
+                        aug[r_off + j] = aug[r_off + j] ^ gf_mul(f, aug[col_off + j])
+                    }
+                }
+            }
+        }
+    }
+    for r in 0u64..e {
+        let row_off: u64 = r * 32u64
+        for c in 0u64..e {
+            inv_out[r * e + c] = aug[row_off + e + c]
+        }
+    }
+}
+
+/// Encodes m GF(2^8) Cauchy parity shards of shard_len = ceil(data.len() / k) bytes.
+/// Returns total parity bytes written (m * shard_len).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn cauchy_block_encode_parity(
+    data: [u8],
+    k: u32,
+    m: u32,
+    mut out_parity: [u8],
+) -> u64 fails { FecError } {
+    let dlen: u64 = data.len()
+    if dlen == 0u64 { fail .Truncated }
+    let ku: u64 = k.to_u64()
+    let mu: u64 = m.to_u64()
+    if ku == 0u64 || mu > CAUCHY_BLOCK_MAX_PARITY || ku + mu > CAUCHY_BLOCK_MAX_SHARDS {
+        fail .InvalidWindow
+    }
+    let shard_len: u64 = (dlen + ku - 1u64) / ku
+    let need_out: u64 = mu * shard_len
+    if out_parity.len() < need_out { fail .BufferTooSmall }
+    if mu == 0u64 { return 0u64 }
+
+    for r in 0u64..mu {
+        let p_off: u64 = r * shard_len
+        gf_zero_vec_any(mut out_parity[p_off..p_off + shard_len], shard_len)
+        for c in 0u64..ku {
+            let d_start: u64 = c * shard_len
+            if d_start >= dlen { break }
+            let d_end: u64 = d_start + shard_len
+            let copy_len: u64 = if d_end > dlen { dlen - d_start } else { shard_len }
+            let coeff: u8 = cauchy_sliding_coeff(r.to_u32(), c.to_u32())
+            gf_mul_add_vec_any(
+                mut out_parity[p_off..p_off + copy_len],
+                data[d_start..d_start + copy_len],
+                coeff,
+                copy_len,
+            )
+        }
+    }
+    need_out
+}
+
+/// Recovers all k systematic data shards of shard_len bytes into out_data[0..k*shard_len].
+/// Returns k * shard_len bytes written.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn cauchy_block_recover(
+    shards: [u8],
+    present_mask: u32,
+    shard_len: u64,
+    k: u32,
+    m: u32,
+    mut out_data: [u8],
+) -> u64 fails { FecError } {
+    let ku: u64 = k.to_u64()
+    let mu: u64 = m.to_u64()
+    if ku == 0u64
+        || mu > CAUCHY_BLOCK_MAX_PARITY
+        || ku + mu > CAUCHY_BLOCK_MAX_SHARDS
+        || shard_len == 0u64
+    {
+        fail .InvalidWindow
+    }
+    if shard_len > shards.len() / (ku + mu) || shard_len > out_data.len() / ku {
+        fail .BufferTooSmall
+    }
+    let total_shards_bytes: u64 = (ku + mu) * shard_len
+    let out_bytes: u64 = ku * shard_len
+    if shards.len() < total_shards_bytes || out_data.len() < out_bytes {
+        fail .BufferTooSmall
+    }
+
+    let lost: [u8; 16] = [0u8; 16]
+    let pres: [u8; 32] = [0u8; 32]
+    let used_p: [u8; 16] = [0u8; 16]
+    let e_cnt: u64 = 0u64
+    let p_cnt: u64 = 0u64
+
+    for c in 0u64..ku {
+        if ((present_mask >> c.to_u32()) & 1u32) != 0u32 {
+            let off: u64 = c * shard_len
+            let _ = std.slice.copy_from<u8>(
+                mut out_data[off..off + shard_len],
+                shards[off..off + shard_len],
+            )
+            pres[p_cnt] = c.to_u8()
+            p_cnt += 1u64
+        } else {
+            if e_cnt >= CAUCHY_BLOCK_MAX_PARITY { fail .Truncated }
+            lost[e_cnt] = c.to_u8()
+            e_cnt += 1u64
+        }
+    }
+    if e_cnt == 0u64 { return out_bytes }
+
+    let up_cnt: u64 = 0u64
+    for r in 0u64..mu {
+        let bit_idx: u32 = (ku + r).to_u32()
+        if ((present_mask >> bit_idx) & 1u32) != 0u32 && up_cnt < e_cnt {
+            used_p[up_cnt] = r.to_u8()
+            up_cnt += 1u64
+        }
+    }
+    if up_cnt < e_cnt { fail .Truncated }
+
+    if e_cnt == 1u64 && used_p[0u64] == 0u8 {
+        let d_off: u64 = lost[0u64].to_u64() * shard_len
+        let p_off: u64 = ku * shard_len
+        let _ = std.slice.copy_from<u8>(
+            mut out_data[d_off..d_off + shard_len],
+            shards[p_off..p_off + shard_len],
+        )
+        for j in 0u64..p_cnt {
+            let s_off: u64 = pres[j].to_u64() * shard_len
+            gf_xor_vec_any(
+                mut out_data[d_off..d_off + shard_len],
+                shards[s_off..s_off + shard_len],
+                shard_len,
+            )
+        }
+        return out_bytes
+    }
+
+    let a_mat: [u8; 256] = [0u8; 256]
+    let a_inv: [u8; 256] = [0u8; 256]
+    for r in 0u64..e_cnt {
+        for c in 0u64..e_cnt {
+            a_mat[r * e_cnt + c] = cauchy_sliding_coeff(used_p[r].to_u32(), lost[c].to_u32())
+        }
+    }
+    cauchy_block_invert_small(a_mat, e_cnt, mut a_inv)?
+
+    for b in 0u64..e_cnt {
+        let d_off: u64 = lost[b].to_u64() * shard_len
+        gf_zero_vec_any(mut out_data[d_off..d_off + shard_len], shard_len)
+        for a in 0u64..e_cnt {
+            let coeff: u8 = a_inv[b * e_cnt + a]
+            let p_off: u64 = (ku + used_p[a].to_u64()) * shard_len
+            gf_mul_add_vec_any(
+                mut out_data[d_off..d_off + shard_len],
+                shards[p_off..p_off + shard_len],
+                coeff,
+                shard_len,
+            )
+        }
+        for j in 0u64..p_cnt {
+            let acc: u8 = 0u8
+            for a in 0u64..e_cnt {
+                acc = acc ^ gf_mul(
+                    a_inv[b * e_cnt + a],
+                    cauchy_sliding_coeff(used_p[a].to_u32(), pres[j].to_u32()),
+                )
+            }
+            let s_off: u64 = pres[j].to_u64() * shard_len
+            gf_mul_add_vec_any(
+                mut out_data[d_off..d_off + shard_len],
+                shards[s_off..s_off + shard_len],
+                acc,
+                shard_len,
+            )
+        }
+    }
+    out_bytes
+}

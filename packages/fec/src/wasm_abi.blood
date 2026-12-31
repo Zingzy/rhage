@@ -1,0 +1,47 @@
+namespace rhage_fec
+
+priv fn fec_error_to_rc(err: FecError) -> i64 {
+    match err {
+        .Truncated => -1i64
+        .RankDeficient => -2i64
+        .BufferTooSmall => -3i64
+        _ => -4i64
+    }
+}
+
+/// Exported zero-import WASM32/C ABI encoder matching pulse.fec.wasm.
+@export("pulse_cauchy_encode_parity")
+pub fn c_cauchy_encode_parity(
+    data: [u8],
+    k: u32,
+    m: u32,
+    mut out_parity: [u8],
+) -> i64 {
+    match (try cauchy_block_encode_parity(data, k, m, mut out_parity)) {
+        .Ok(written) => written.to_i64()
+        .Err(e) => fec_error_to_rc(e)
+    }
+}
+
+/// Exported zero-import WASM32/C ABI decoder matching pulse.fec.wasm.
+@export("pulse_cauchy_recover")
+pub fn c_cauchy_recover(
+    shards: [u8],
+    present_mask_u32: u32,
+    shard_len: u32,
+    k: u32,
+    m: u32,
+    mut out_data: [u8],
+) -> i64 {
+    match (try cauchy_block_recover(
+        shards,
+        present_mask_u32,
+        shard_len.to_u64(),
+        k,
+        m,
+        mut out_data,
+    )) {
+        .Ok(written) => written.to_i64()
+        .Err(e) => fec_error_to_rc(e)
+    }
+}

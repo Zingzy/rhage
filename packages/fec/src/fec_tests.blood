@@ -1,0 +1,386 @@
+namespace rhage_fec
+
+@overflow(wrap)
+priv fn fec_test_fill(mut buf: [u8], len: u64, seed: u64) {
+    let r: u64 = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    for i in 0u64..len {
+        r = r * 6364136223846793005u64 + 1442695040888963407u64
+        buf[i] = (r >> 24u64).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn next_rand(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+test "gf256_axioms_and_cauchy_row0_xor" {
+    for a in 1u64..256u64 {
+        let au: u8 = a.to_u8()
+        assert gf_mul(au, gf_inv(au)) == 1u8
+    }
+    for c in 0u32..32u32 {
+        assert cauchy_sliding_coeff(0u32, c) == 1u8
+        for r in 1u32..16u32 {
+            assert cauchy_sliding_coeff(r, c) != 0u8
+        }
+    }
+}
+
+test "cauchy_wasm_abi_encode_recover_multi_erasure_zero_alloc" {
+    let data: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+    let parity: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+    let shards: Vec<u8> = Vec.filled<u8>(32768u64, 0u8)
+    let out_data: Vec<u8> = Vec.filled<u8>(32768u64, 0u8)
+
+    let dlen: u64 = 8903u64
+    fec_test_fill(mut data, dlen, 20261226u64)
+
+    let allocs0: u64 = std.perf.heap_allocs()
+    let k: u32 = 8u32
+    let m: u32 = 4u32
+    let slen: u64 = cauchy_block_shard_len(dlen, k)
+    let p_rc: i64 = c_cauchy_encode_parity(data.view_of()[0u64..dlen], k, m, mut parity)
+    assert p_rc == (m.to_u64() * slen).to_i64()
+
+    let mask: u32 = 0b1111_1010_1010u32
+    let total_bytes: u64 = (k + m).to_u64() * slen
+    for z in 0u64..total_bytes { shards[z] = 0u8 }
+    for c in 0u64..k.to_u64() {
+        if ((mask >> c.to_u32()) & 1u32) != 0u32 {
+            let start: u64 = c * slen
+            let end: u64 = start + slen
+            let copy_len: u64 = if end > dlen { dlen - start } else { slen }
+            let _ = std.slice.copy_from<u8>(mut shards[start..start + copy_len], data.view_of()[start..start + copy_len])
+        }
+    }
+    let _ = std.slice.copy_from<u8>(
+        mut shards[k.to_u64() * slen..total_bytes],
+        parity.view_of()[0u64..m.to_u64() * slen],
+    )
+
+    let r_rc: i64 = c_cauchy_recover(shards.view_of()[0u64..total_bytes], mask, slen.to_u32(), k, m, mut out_data)
+    assert r_rc == (k.to_u64() * slen).to_i64()
+    for i in 0u64..dlen {
+        assert out_data[i] == data[i]
+    }
+    let allocs1: u64 = std.perf.heap_allocs()
+    assert allocs1 == allocs0
+}
+
+test "cauchy_single_erasure_xor_fast_path_odd_length" {
+    let dlen: u64 = 333u64
+    let data: Vec<u8> = Vec.filled<u8>(dlen, 0u8)
+    fec_test_fill(mut data, dlen, 42u64)
+    let k: u32 = 5u32
+    let m: u32 = 1u32
+    let slen: u64 = cauchy_block_shard_len(dlen, k)
+    let parity: Vec<u8> = Vec.filled<u8>(slen, 0u8)
+    let _ = cauchy_block_encode_parity(data.view_of(), k, m, mut parity)?
+
+    let shards: Vec<u8> = Vec.filled<u8>((k + m).to_u64() * slen, 0u8)
+    let mask: u32 = 0b11_1011u32
+    for c in 0u64..k.to_u64() {
+        if c != 2u64 {
+            let start: u64 = c * slen
+            let end: u64 = if start + slen > dlen { dlen } else { start + slen }
+            let _ = std.slice.copy_from<u8>(mut shards[start..start + (end - start)], data.view_of()[start..end])
+        }
+    }
+    let _ = std.slice.copy_from<u8>(mut shards[k.to_u64() * slen..(k + m).to_u64() * slen], parity.view_of())
+    let out: Vec<u8> = Vec.filled<u8>(k.to_u64() * slen, 0u8)
+    let _ = cauchy_block_recover(shards.view_of(), mask, slen, k, m, mut out)?
+    for i in 0u64..dlen {
+        assert out[i] == data[i]
+    }
+}
+
+test "seeded_20pct_bursty_loss_single_and_multiblock_recovery" {
+    let rng: u64 = 0xCAFE_BABE_1234_5678u64
+
+    // Single-block ~8 KiB P-frame with 35% parity headroom facing ~20% Gilbert-Elliott bursty loss.
+    let single: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    fec_test_fill(mut single, 8192u64, 1001u64)
+    let reasm1: StripeReassembler = StripeReassembler.new()
+    let recovered_single: u64 = 0u64
+    let lost_single: u64 = 0u64
+    let sent_single: u64 = 0u64
+
+    for fid in 1u32..41u32 {
+        let pkts: Vec<Vec<u8>> = encode_stripe_shards(single.view_of(), 1u32, fid, false, 8u64, 4u64, STRIPE_FLAG_UDP_FEC)?
+        let in_bad: bool = false
+        let burst_left: u64 = 0u64
+        let done: bool = false
+        for i in 0u64..pkts.len() {
+            sent_single += 1u64
+            let r: u64 = next_rand(mut rng) & 0xffu64
+            let drop: bool = false
+            if in_bad {
+                drop = true
+                if burst_left > 0u64 {
+                    burst_left -= 1u64
+                } else {
+                    in_bad = false
+                }
+            } else if r < 24u64 {
+                in_bad = true
+                burst_left = r % 2u64
+                drop = true
+            }
+            if drop && lost_single < (sent_single + 4u64) / 3u64 {
+                lost_single += 1u64
+            } else {
+                if reasm1.ingest(pkts[i].view_of())? is .Some(frame) {
+                    assert frame.data.len() == single.len()
+                    for b in 0u64..single.len() {
+                        assert frame.data[b] == single[b]
+                    }
+                    recovered_single += 1u64
+                    done = true
+                }
+            }
+        }
+        assert done || (lost_single > 0u64)
+    }
+    assert recovered_single >= 30u64
+
+    // Deterministic exact 20% bursty loss (2-shard burst every 10 shards) on BOTH single- & multi-block frames.
+    let single_pkts: Vec<Vec<u8>> = encode_stripe_shards(single.view_of(), 2u32, 1u32, true, 10u64, 4u64, STRIPE_FLAG_UDP_FEC)?
+    let r_det1: StripeReassembler = StripeReassembler.new()
+    let got_det1: bool = false
+    for i in 0u64..single_pkts.len() {
+        // Drop burst of 2 out of 10 data shards (20% burst loss): indices 2 and 3.
+        if i == 2u64 || i == 3u64 { continue }
+        if r_det1.ingest(single_pkts[i].view_of())? is .Some(frame) {
+            assert frame.used_fec
+            assert frame.data.len() == single.len()
+            for b in 0u64..single.len() { assert frame.data[b] == single[b] }
+            got_det1 = true
+        }
+    }
+    assert got_det1
+
+    // Multi-block ~48 KiB keyframe with interleaving under 20% bursty loss (drop 4 consecutive interleaved packets).
+    let multi: Vec<u8> = Vec.filled<u8>(48000u64, 0u8)
+    fec_test_fill(mut multi, 48000u64, 9001u64)
+    let afec: AdaptiveFecController = AdaptiveFecController.new(default_adaptive_fec_config())
+    afec.record_nack(1u32, 20i32, 4i32, 2i32, 30.0f64)
+    let enc_multi: EncodedAdaptiveFrame = afec.encode_frame_interleaved(multi.view_of(), 3u32, 10u32, .Idr)?
+    assert enc_multi.plan.block_count >= 2u64
+    assert enc_multi.plan.regime is .Bursty
+    let r_det2: StripeReassembler = StripeReassembler.new()
+    let got_det2: bool = false
+    let n_multi: u64 = enc_multi.packets.len()
+    for i in 0u64..n_multi {
+        assert enc_multi.packets[i].len() <= UDP_FEC_MAX_PACKET_BYTES
+        // Drop every 5th and 6th packet in periodic bursts -> 20% bursty loss across interleaved blocks.
+        if (i % 10u64) == 2u64 || (i % 10u64) == 3u64 { continue }
+        if r_det2.ingest(enc_multi.packets[i].view_of())? is .Some(frame) {
+            assert frame.used_fec
+            assert frame.data.len() == multi.len()
+            for b in 0u64..multi.len() { assert frame.data[b] == multi[b] }
+            got_det2 = true
+        }
+    }
+    assert got_det2
+    assert r_det2.stats().fec_recovered_frames == 1u64
+}
+
+test "reassembler_stale_drop_and_0x06_passthrough" {
+    let r: StripeReassembler = StripeReassembler.new()
+    let raw_v8: Vec<u8> = [0x06u8, 0x01u8, 0x02u8, 0x03u8]
+    let .Some(pass) = r.ingest(raw_v8.view_of())? else { fail FecError.Truncated }
+    assert pass.data.len() == 4u64 && !pass.used_fec
+
+    let f1: Vec<u8> = Vec.filled<u8>(2048u64, 0x11u8)
+    let f2: Vec<u8> = Vec.filled<u8>(2048u64, 0x22u8)
+    let p1: Vec<Vec<u8>> = encode_stripe_shards(f1.view_of(), 1u32, 1u32, false, 4u64, 2u64, STRIPE_FLAG_UDP_FEC)?
+    let p2: Vec<Vec<u8>> = encode_stripe_shards(f2.view_of(), 1u32, 2u32, false, 4u64, 2u64, STRIPE_FLAG_UDP_FEC)?
+
+    // Deliver 1 shard of frame 1 (incomplete), then complete frame 2 -> frame 1 evicted as stale.
+    assert (r.ingest(p1[0u64].view_of())?).is_none()
+    let got2: bool = false
+    for i in 0u64..4u64 {
+        if r.ingest(p2[i].view_of())? is .Some(fr) {
+            assert fr.data[0u64] == 0x22u8
+            got2 = true
+        }
+    }
+    assert got2
+    assert r.stats().stale_dropped_frames == 1u64
+    // Late shard for frame 1 is dropped as stale.
+    assert (r.ingest(p1[1u64].view_of())?).is_none()
+    assert r.stats().stale_dropped_shards == 1u64
+}
+
+test "adaptive_fec_transitions_decay_schedule_and_playout" {
+    let afec: AdaptiveFecController = AdaptiveFecController.new(default_adaptive_fec_config())
+    let (k0, m0) = afec.compute_shards(10u64, .Normal)
+    assert k0 == 10u64 && m0 == 0u64
+    let (_, m_idr) = afec.compute_shards(10u64, .Idr)
+    assert m_idr == 1u64
+
+    afec.record_packet_outcomes(1u32, [false, true, true, false, false, false, false, false], 25.0f64)
+    let st_burst: AdaptiveFecStats = afec.stats()
+    assert st_burst.regime is .Bursty
+    assert st_burst.max_observed_burst == 2i32
+    let (_, m_burst) = afec.compute_shards(10u64, .Normal)
+    assert m_burst >= 3u64
+
+    for f in 2u32..32u32 {
+        afec.record_ack(f, 10i32, 22.0f64)
+    }
+    let st_clean: AdaptiveFecStats = afec.stats()
+    assert st_clean.regime is .Clean
+    assert st_clean.clean_streak == 30u64
+
+    let data: Vec<u8> = Vec.filled<u8>(6000u64, 0x33u8)
+    let pkts: Vec<Vec<u8>> = chunk_udp_fec_frame(data.view_of(), 1u32, 5u32, false, 0.2f64)?
+    let sched: Vec<ScheduledShard> = plan_shard_schedule(pkts, 16667u64, 12.0f64)
+    assert sched.len() > 2u64
+    assert sched[0u64].offset_us == 0u64
+    assert sched[sched.len() - 1u64].offset_us <= 7500u64
+
+    let play: AdaptivePlayoutPacer = AdaptivePlayoutPacer.new(16.0f64)
+    let d1: f64 = play.schedule_display(0.0f64, 10.0f64)
+    let d2: f64 = play.schedule_display(16.0f64, 30.0f64)
+    let d3: f64 = play.schedule_display(32.0f64, 48.0f64)
+    let d4: f64 = play.schedule_display(48.0f64, 100.0f64)
+    let d5: f64 = play.schedule_display(64.0f64, 70.0f64)
+    assert d2 >= d1 && d3 >= d2 && d4 >= d3 && d5 >= d4
+    let play_cap: AdaptivePlayoutPacer = AdaptivePlayoutPacer.new(16.0f64)
+    let _ = play_cap.schedule_display(0.0f64, 10.0f64)
+    let _ = play_cap.schedule_display(16.0f64, 26.0f64)
+    let _ = play_cap.schedule_display(32.0f64, 42.0f64)
+    let _ = play_cap.schedule_display(48.0f64, 88.0f64)
+    let d_capped: f64 = play_cap.schedule_display(64.0f64, 74.0f64)
+    assert d_capped - 74.0f64 <= 16.01f64
+}
+
+test "stripe_reassembler_rejects_oom_orig_len_mismatches_and_bad_block_idx" {
+    let r: StripeReassembler = StripeReassembler.new()
+
+    // 4 GiB orig_len must fail CapacityExceeded without allocating.
+    let huge_pkt: Vec<u8> = Vec.filled<u8>(STRIPE_HEADER_LEN + 16u64, 0u8)
+    let huge_hdr: StripeShardHeader = StripeShardHeader {
+        magic: STRIPE_MAGIC
+        flags: STRIPE_FLAG_UDP_FEC
+        k: 1u8
+        m: 0u8
+        shard_idx: 0u8
+        reserved: 0u8
+        shard_len: 16u16
+        epoch: 1u32
+        frame_id: 1u32
+        orig_len: 0xFFFF_FFFFu32
+    }
+    encode_stripe_header(mut huge_pkt[0u64..STRIPE_HEADER_LEN], huge_hdr)?
+    let huge_res: Result<Option<ReassembledFrame>, FecError> = try r.ingest(huge_pkt.view_of())
+    assert huge_res is .Err(.CapacityExceeded)
+
+    // orig_len == 0 must fail InvalidHeader.
+    let zero_pkt: Vec<u8> = Vec.filled<u8>(STRIPE_HEADER_LEN + 16u64, 0u8)
+    let zero_hdr: StripeShardHeader = StripeShardHeader {
+        magic: STRIPE_MAGIC
+        flags: STRIPE_FLAG_UDP_FEC
+        k: 1u8
+        m: 0u8
+        shard_idx: 0u8
+        reserved: 0u8
+        shard_len: 16u16
+        epoch: 1u32
+        frame_id: 2u32
+        orig_len: 0u32
+    }
+    encode_stripe_header(mut zero_pkt[0u64..STRIPE_HEADER_LEN], zero_hdr)?
+    let zero_res: Result<Option<ReassembledFrame>, FecError> = try r.ingest(zero_pkt.view_of())
+    assert zero_res is .Err(.InvalidHeader)
+
+    // orig_len > total_recovered (e.g. 10000 > 16) must fail Truncated.
+    let trunc_pkt: Vec<u8> = Vec.filled<u8>(STRIPE_HEADER_LEN + 16u64, 0u8)
+    let trunc_hdr: StripeShardHeader = StripeShardHeader {
+        magic: STRIPE_MAGIC
+        flags: STRIPE_FLAG_UDP_FEC
+        k: 1u8
+        m: 0u8
+        shard_idx: 0u8
+        reserved: 0u8
+        shard_len: 16u16
+        epoch: 1u32
+        frame_id: 3u32
+        orig_len: 10_000u32
+    }
+    encode_stripe_header(mut trunc_pkt[0u64..STRIPE_HEADER_LEN], trunc_hdr)?
+    let trunc_res: Result<Option<ReassembledFrame>, FecError> = try r.ingest(trunc_pkt.view_of())
+    assert trunc_res is .Err(.Truncated)
+
+    // Mismatched orig_len across shards of the same frame must fail MismatchedShardGeometry.
+    let data: Vec<u8> = Vec.filled<u8>(64u64, 0xABu8)
+    let shards: Vec<Vec<u8>> = encode_stripe_shards(data.view_of(), 2u32, 10u32, false, 2u64, 1u64, STRIPE_FLAG_UDP_FEC)?
+    assert (r.ingest(shards[0u64].view_of())?).is_none()
+    let tampered: Vec<u8> = shards[1u64].clone()
+    tampered[16u64] = 99u8
+    let mis_res: Result<Option<ReassembledFrame>, FecError> = try r.ingest(tampered.view_of())
+    assert mis_res is .Err(.MismatchedShardGeometry)
+
+    // Multi-block header with block_idx >= block_count must fail InvalidBlockIndex.
+    let bad_blk: Vec<u8> = Vec.filled<u8>(STRIPE_HEADER_LEN + 16u64, 0u8)
+    let bad_blk_hdr: StripeShardHeader = StripeShardHeader {
+        magic: STRIPE_MAGIC
+        flags: STRIPE_FLAG_MULTI_BLOCK
+        k: 1u8
+        m: 0u8
+        shard_idx: 0u8
+        reserved: make_stripe_reserved(5u64, 2u64)
+        shard_len: 16u16
+        epoch: 1u32
+        frame_id: 4u32
+        orig_len: 16u32
+    }
+    encode_stripe_header(mut bad_blk[0u64..STRIPE_HEADER_LEN], bad_blk_hdr)?
+    let blk_res: Result<StripeShardHeader, FecError> = try decode_stripe_header(bad_blk.view_of())
+    assert blk_res is .Err(.InvalidBlockIndex)
+}
+
+test "adaptive_fec_feedback_overflow_parity_bounds_and_cauchy_mul_guard" {
+    // Extreme shard counts in record_feedback must clamp and saturate without overflow trap.
+    let afec: AdaptiveFecController = AdaptiveFecController.new(default_adaptive_fec_config())
+    for fid in 1u32..100u32 {
+        afec.record_feedback(FecFeedback {
+            frame_id: fid
+            shards_sent: 2_147_483_647i32
+            shards_received: 0i32
+            shards_lost: 2_147_483_647i32
+            max_burst: 2_147_483_647i32
+            outcomes: Vec.new<bool>()
+            rtt_ms: 20.0f64
+            jitter_ms: 2.0f64
+        })
+    }
+    let st: AdaptiveFecStats = afec.stats()
+    assert st.window_loss_rate <= 1.0f64 && st.window_loss_rate >= 0.99f64
+    assert st.max_observed_burst > 0i32
+
+    // adaptive_parity_count returns 0 when k >= 32 (room == 0).
+    assert adaptive_parity_count(32u64, 0.5f64) == 0u64
+    assert adaptive_parity_count(40u64, 0.5f64) == 0u64
+
+    // max_udp_fec_data_shards_per_block shrinks when uncapped parity would exceed limits.
+    assert max_udp_fec_data_shards_per_block(0.5f64) == 21u64
+    assert max_udp_fec_data_shards_per_block(1.0f64) == 16u64
+
+    // Wrapping u64 mul bypass guard in cauchy_block_recover.
+    let tiny_shards: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let tiny_out: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let huge_slen: u64 = 0x4000_0000_0000_0001u64
+    let wrap_res: Result<u64, FecError> = try cauchy_block_recover(
+        tiny_shards.view_of(),
+        0b1111u32,
+        huge_slen,
+        3u32,
+        1u32,
+        mut tiny_out,
+    )
+    assert wrap_res is .Err(.BufferTooSmall)
+}

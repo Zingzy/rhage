@@ -1,0 +1,629 @@
+namespace rhage_fec
+
+pub const STRIPE_MAGIC: u8 = 0x53u8
+pub const STRIPE_HEADER_LEN: u64 = 20u64
+pub const WIRE_MAGIC_V8: u8 = 0x06u8
+
+pub const STRIPE_FLAG_IS_KEY: u8 = 0x01u8
+pub const STRIPE_FLAG_PARITY: u8 = 0x02u8
+pub const STRIPE_FLAG_UDP_FEC: u8 = 0x04u8
+pub const STRIPE_FLAG_MULTI_BLOCK: u8 = 0x08u8
+
+pub const STRIPE_MAX_SHARDS: u64 = 32u64
+pub const STRIPE_MAX_PARITY: u64 = 16u64
+pub const STRIPE_MAX_SHARD_LEN: u64 = 65535u64
+pub const STRIPE_MAX_ORIG_LEN: u64 = 16_777_216u64
+
+pub const UDP_FEC_MAX_PACKET_BYTES: u64 = 1150u64
+pub const UDP_FEC_MAX_SHARD_PAYLOAD: u64 = 1130u64
+pub const UDP_FEC_ALIGNED_SHARD_MAX: u64 = 1120u64
+pub const UDP_FEC_DEFAULT_LOSS_RATE: f64 = 0.05f64
+pub const UDP_FEC_MAX_BLOCKS: u64 = 16u64
+pub const REASSEMBLER_MAX_INFLIGHT: u64 = 32u64
+
+/// 20-byte aligned little-endian header carried by every 0x53 Cauchy FEC shard.
+@derive(Copy, Eq)
+pub struct StripeShardHeader {
+    pub magic: u8
+    pub flags: u8
+    pub k: u8
+    pub m: u8
+    pub shard_idx: u8
+    pub reserved: u8
+    pub shard_len: u16
+    pub epoch: u32
+    pub frame_id: u32
+    pub orig_len: u32
+}
+
+pub struct ReassembledFrame {
+    pub data: Vec<u8>
+    pub header: StripeShardHeader
+    pub used_fec: bool
+}
+
+@derive(Copy, Eq)
+pub struct StripeReassemblerStats {
+    pub frames_completed: u64
+    pub frames_direct: u64
+    pub fec_recovered_frames: u64
+    pub stale_dropped_frames: u64
+    pub stale_dropped_shards: u64
+    pub shards_received: u64
+}
+
+priv struct StripeBlockBuf {
+    k: u64
+    m: u64
+    shard_len: u64
+    present_mask: u32
+    present_cnt: u64
+    shards_flat: Vec<u8>
+    done: bool
+    recovered: Vec<u8>
+}
+
+priv struct StripeFrameBuf {
+    epoch: u32
+    frame_id: u32
+    orig_len: u64
+    is_key: bool
+    block_count: u64
+    blocks_done: u64
+    used_fec: bool
+    blocks: Vec<Option<StripeBlockBuf>>
+}
+
+/// Sans-I/O 0x53 Cauchy-coded frame reassembler with stale-frame dropping and bounded inflight.
+pub struct StripeReassembler {
+    has_completed: bool
+    completed_epoch: u32
+    highest_completed_fid: u32
+    inflight: Vec<StripeFrameBuf>
+    stats: StripeReassemblerStats
+}
+
+priv fn get_u16_le(src: [u8], at: u64) -> u16 {
+    src[at].to_u16() | (src[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn get_u32_le(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1u64].to_u32() << 8u32)
+        | (src[at + 2u64].to_u32() << 16u32)
+        | (src[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn put_u16_le(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v & 0xffu16).to_u8()
+    dst[at + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn put_u32_le(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xffu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+/// Signed wrapping difference (a - b) as i32 for monotonic frame ID comparison.
+@overflow(wrap)
+priv fn fid_diff(a: u32, b: u32) -> i32 {
+    let d: u32 = a - b
+    if d >= 0x8000_0000u32 {
+        (d.to_i64() - 0x1_0000_0000i64).to_i32()
+    } else {
+        d.to_i32()
+    }
+}
+
+/// Packs block index (0..15) and block count (1..16) into the 0x53 reserved byte.
+pub fn make_stripe_reserved(block_idx: u64, block_count: u64) -> u8 {
+    if block_count <= 1u64 { return 0u8 }
+    (((block_count - 1u64) & 0x0fu64) << 4u64 | (block_idx & 0x0fu64)).to_u8()
+}
+
+/// Returns block index encoded in a 0x53 header.
+pub fn stripe_block_idx(hdr: StripeShardHeader) -> u64 {
+    if (hdr.flags & STRIPE_FLAG_MULTI_BLOCK) == 0u8 { return 0u64 }
+    (hdr.reserved & 0x0fu8).to_u64()
+}
+
+/// Returns block count encoded in a 0x53 header.
+pub fn stripe_block_count(hdr: StripeShardHeader) -> u64 {
+    if (hdr.flags & STRIPE_FLAG_MULTI_BLOCK) == 0u8 { return 1u64 }
+    ((hdr.reserved >> 4u8) & 0x0fu8).to_u64() + 1u64
+}
+
+/// Writes a 20-byte 0x53 header into dst.
+pub fn encode_stripe_header(mut dst: [u8], hdr: StripeShardHeader) fails { FecError } {
+    if dst.len() < STRIPE_HEADER_LEN { fail .BufferTooSmall }
+    dst[0u64] = STRIPE_MAGIC
+    dst[1u64] = hdr.flags
+    dst[2u64] = hdr.k
+    dst[3u64] = hdr.m
+    dst[4u64] = hdr.shard_idx
+    dst[5u64] = hdr.reserved
+    put_u16_le(mut dst, 6u64, hdr.shard_len)
+    put_u32_le(mut dst, 8u64, hdr.epoch)
+    put_u32_le(mut dst, 12u64, hdr.frame_id)
+    put_u32_le(mut dst, 16u64, hdr.orig_len)
+}
+
+/// Parses and validates a 20-byte 0x53 shard header.
+pub fn decode_stripe_header(pkt: [u8]) -> StripeShardHeader fails { FecError } {
+    if pkt.len() < STRIPE_HEADER_LEN { fail .Truncated }
+    if pkt[0u64] != STRIPE_MAGIC { fail .InvalidHeader }
+    let hdr: StripeShardHeader = StripeShardHeader {
+        magic: pkt[0u64]
+        flags: pkt[1u64]
+        k: pkt[2u64]
+        m: pkt[3u64]
+        shard_idx: pkt[4u64]
+        reserved: pkt[5u64]
+        shard_len: get_u16_le(pkt, 6u64)
+        epoch: get_u32_le(pkt, 8u64)
+        frame_id: get_u32_le(pkt, 12u64)
+        orig_len: get_u32_le(pkt, 16u64)
+    }
+    let total: u64 = hdr.k.to_u64() + hdr.m.to_u64()
+    if hdr.k == 0u8 || hdr.m.to_u64() > STRIPE_MAX_PARITY || total > STRIPE_MAX_SHARDS || hdr.shard_idx.to_u64() >= total {
+        fail .InvalidWindow
+    }
+    if (hdr.flags & STRIPE_FLAG_MULTI_BLOCK) != 0u8 {
+        if stripe_block_idx(hdr) >= stripe_block_count(hdr) {
+            fail .InvalidBlockIndex
+        }
+    }
+    let need: u64 = STRIPE_HEADER_LEN + hdr.shard_len.to_u64()
+    if hdr.shard_len == 0u16 || pkt.len() < need {
+        fail .Truncated
+    }
+    hdr
+}
+
+/// Computes m = max(1, ceil(k * loss_rate)), clamped to Cauchy limits (1 <= m <= 16, k + m <= 32, 0 if k >= 32).
+pub fn adaptive_parity_count(k: u64, loss_rate: f64) -> u64 {
+    if k == 0u64 { return 1u64 }
+    let room: u64 = if k < STRIPE_MAX_SHARDS { STRIPE_MAX_SHARDS - k } else { 0u64 }
+    if room == 0u64 { return 0u64 }
+    let lr: f64 = if std.f64.is_nan(loss_rate) || loss_rate < 0.0f64 {
+        0.0f64
+    } else if loss_rate > 1.0f64 {
+        1.0f64
+    } else {
+        loss_rate
+    }
+    let raw_m: u64 = std.f64.ceil(k.to_f64() * lr).to_u64()
+    let m: u64 = if raw_m < 1u64 { 1u64 } else { raw_m }
+    let max_m: u64 = if room < STRIPE_MAX_PARITY { room } else { STRIPE_MAX_PARITY }
+    if m > max_m { max_m } else { m }
+}
+
+/// Converts channel loss rate p into MDS parity ratio p/(1-p), capped at 1.0 for p >= 0.5.
+pub fn parity_ratio_for_channel_loss(loss_rate: f64) -> f64 {
+    if std.f64.is_nan(loss_rate) || loss_rate <= 0.0f64 { return 0.0f64 }
+    if loss_rate >= 0.5f64 { return 1.0f64 }
+    loss_rate / (1.0f64 - loss_rate)
+}
+
+/// Returns max systematic data shards per Cauchy block for a fixed loss rate.
+pub fn max_udp_fec_data_shards_per_block(loss_rate: f64) -> u64 {
+    let lr: f64 = if std.f64.is_nan(loss_rate) || loss_rate < 0.0f64 {
+        0.0f64
+    } else if loss_rate > 1.0f64 {
+        1.0f64
+    } else {
+        loss_rate
+    }
+    let best: u64 = 1u64
+    for k in 1u64..25u64 {
+        let ceil_m: u64 = std.f64.ceil(k.to_f64() * lr).to_u64()
+        let raw_m: u64 = if ceil_m < 1u64 { 1u64 } else { ceil_m }
+        if k + raw_m <= STRIPE_MAX_SHARDS && raw_m <= STRIPE_MAX_PARITY {
+            best = k
+        }
+    }
+    best
+}
+
+pub fn encode_stripe_block_shards(
+    block_data: [u8],
+    epoch: u32,
+    frame_id: u32,
+    orig_frame_len: u32,
+    is_key: bool,
+    k: u64,
+    m: u64,
+    block_idx: u64,
+    block_count: u64,
+    extra_flags: u8,
+) -> Vec<Vec<u8>> fails { FecError } {
+    if block_data.len() == 0u64 { fail .Truncated }
+    if k == 0u64 || m > STRIPE_MAX_PARITY || k + m > STRIPE_MAX_SHARDS { fail .InvalidWindow }
+    let shard_len: u64 = cauchy_block_shard_len(block_data.len(), k.to_u32())
+    if shard_len > STRIPE_MAX_SHARD_LEN { fail .InvalidWindow }
+
+    let parity_buf: Vec<u8> = if m > 0u64 {
+        let pb: Vec<u8> = Vec.filled<u8>(m * shard_len, 0u8)
+        let _ = cauchy_block_encode_parity(block_data, k.to_u32(), m.to_u32(), mut pb)?
+        pb
+    } else {
+        Vec.new<u8>()
+    }
+
+    let base_flags: u8 = extra_flags
+    if is_key { base_flags = base_flags | STRIPE_FLAG_IS_KEY }
+    if block_count > 1u64 { base_flags = base_flags | STRIPE_FLAG_MULTI_BLOCK }
+    let reserved: u8 = make_stripe_reserved(block_idx, block_count)
+    let total: u64 = k + m
+    let pkts: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(total)
+    let dlen: u64 = block_data.len()
+
+    for idx in 0u64..total {
+        let flags: u8 = if idx >= k { base_flags | STRIPE_FLAG_PARITY } else { base_flags }
+        let pkt: Vec<u8> = Vec.filled<u8>(STRIPE_HEADER_LEN + shard_len, 0u8)
+        let hdr: StripeShardHeader = StripeShardHeader {
+            magic: STRIPE_MAGIC
+            flags: flags
+            k: k.to_u8()
+            m: m.to_u8()
+            shard_idx: idx.to_u8()
+            reserved: reserved
+            shard_len: shard_len.to_u16()
+            epoch: epoch
+            frame_id: frame_id
+            orig_len: orig_frame_len
+        }
+        encode_stripe_header(mut pkt[0u64..STRIPE_HEADER_LEN], hdr)?
+        if idx < k {
+            let d_start: u64 = idx * shard_len
+            if d_start < dlen {
+                let d_end: u64 = if d_start + shard_len > dlen { dlen } else { d_start + shard_len }
+                let copy_len: u64 = d_end - d_start
+                let _ = std.slice.copy_from<u8>(
+                    mut pkt[STRIPE_HEADER_LEN..STRIPE_HEADER_LEN + copy_len],
+                    block_data[d_start..d_end],
+                )
+            }
+        } else {
+            let p_off: u64 = (idx - k) * shard_len
+            let _ = std.slice.copy_from<u8>(
+                mut pkt[STRIPE_HEADER_LEN..STRIPE_HEADER_LEN + shard_len],
+                parity_buf[p_off..p_off + shard_len],
+            )
+        }
+        pkts.push(move pkt)
+    }
+    pkts
+}
+
+/// Encodes raw_wire into k systematic + m Cauchy parity 0x53 packets (single block).
+pub fn encode_stripe_shards(
+    raw_wire: [u8],
+    epoch: u32,
+    frame_id: u32,
+    is_key: bool,
+    k: u64,
+    m: u64,
+    extra_flags: u8,
+) -> Vec<Vec<u8>> fails { FecError } {
+    encode_stripe_block_shards(
+        raw_wire,
+        epoch,
+        frame_id,
+        raw_wire.len().to_u32(),
+        is_key,
+        k,
+        m,
+        0u64,
+        1u64,
+        extra_flags,
+    )?
+}
+
+/// Packetizes raw_wire into MTU-safe (<= 1150 B) 0x53 Cauchy-coded datagrams across up to 16 blocks.
+pub fn chunk_udp_fec_frame(
+    raw_wire: [u8],
+    epoch: u32,
+    frame_id: u32,
+    is_key: bool,
+    loss_rate: f64,
+) -> Vec<Vec<u8>> fails { FecError } {
+    let total_len: u64 = raw_wire.len()
+    if total_len == 0u64 { return Vec.new<Vec<u8>>() }
+    let lr: f64 = if std.f64.is_nan(loss_rate) || loss_rate < 0.0f64 {
+        0.0f64
+    } else if loss_rate > 1.0f64 {
+        1.0f64
+    } else {
+        loss_rate
+    }
+    let max_k: u64 = max_udp_fec_data_shards_per_block(lr)
+    let max_block_bytes: u64 = max_k * UDP_FEC_ALIGNED_SHARD_MAX
+    let block_count: u64 = (total_len + max_block_bytes - 1u64) / max_block_bytes
+    if block_count > UDP_FEC_MAX_BLOCKS { fail .CapacityExceeded }
+
+    let all_pkts: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(block_count * (max_k + 4u64))
+    for b in 0u64..block_count {
+        let start: u64 = b * max_block_bytes
+        let end: u64 = if start + max_block_bytes > total_len { total_len } else { start + max_block_bytes }
+        let blen: u64 = end - start
+        let raw_k: u64 = (blen + UDP_FEC_ALIGNED_SHARD_MAX - 1u64) / UDP_FEC_ALIGNED_SHARD_MAX
+        let k: u64 = if raw_k < 1u64 { 1u64 } else if raw_k > max_k { max_k } else { raw_k }
+        let m: u64 = adaptive_parity_count(k, lr)
+        let pkts: Vec<Vec<u8>> = encode_stripe_block_shards(
+            raw_wire[start..end],
+            epoch,
+            frame_id,
+            total_len.to_u32(),
+            is_key,
+            k,
+            m,
+            b,
+            block_count,
+            STRIPE_FLAG_UDP_FEC,
+        )?
+        Vec.append_move(mut all_pkts, move pkts)
+    }
+    all_pkts
+}
+
+/// Creates an empty StripeReassembler.
+pub fn StripeReassembler.new() -> StripeReassembler {
+    StripeReassembler {
+        has_completed: false
+        completed_epoch: 0u32
+        highest_completed_fid: 0u32
+        inflight: Vec.new<StripeFrameBuf>()
+        stats: StripeReassemblerStats {
+            frames_completed: 0u64
+            frames_direct: 0u64
+            fec_recovered_frames: 0u64
+            stale_dropped_frames: 0u64
+            stale_dropped_shards: 0u64
+            shards_received: 0u64
+        }
+    }
+}
+
+/// Returns a copy of reassembler statistics.
+pub fn StripeReassembler.stats(r: StripeReassembler) -> StripeReassemblerStats {
+    r.stats
+}
+
+priv fn is_stale_frame(r: StripeReassembler, epoch: u32, frame_id: u32) -> bool {
+    if !r.has_completed { return false }
+    if epoch < r.completed_epoch { return true }
+    epoch == r.completed_epoch && fid_diff(frame_id, r.highest_completed_fid) <= 0i32
+}
+
+priv fn find_inflight_index(r: StripeReassembler, epoch: u32, frame_id: u32) -> Option<u64> {
+    for i in 0u64..r.inflight.len() {
+        if r.inflight[i].epoch == epoch && r.inflight[i].frame_id == frame_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn evict_oldest_inflight(mut r: StripeReassembler) {
+    if r.inflight.len() == 0u64 { return }
+    let oldest_idx: u64 = 0u64
+    for i in 1u64..r.inflight.len() {
+        let cur_ep: u32 = r.inflight[i].epoch
+        let cur_fid: u32 = r.inflight[i].frame_id
+        let old_ep: u32 = r.inflight[oldest_idx].epoch
+        let old_fid: u32 = r.inflight[oldest_idx].frame_id
+        if cur_ep < old_ep || (cur_ep == old_ep && fid_diff(cur_fid, old_fid) < 0i32) {
+            oldest_idx = i
+        }
+    }
+    if (try r.inflight.swap_remove(oldest_idx)).is_ok() {
+        r.stats.stale_dropped_frames += 1u64
+    }
+}
+
+priv fn prune_stale_inflight(mut r: StripeReassembler) {
+    let i: u64 = 0u64
+    while i < r.inflight.len() {
+        if is_stale_frame(r, r.inflight[i].epoch, r.inflight[i].frame_id) {
+            if (try r.inflight.swap_remove(i)).is_ok() {
+                r.stats.stale_dropped_frames += 1u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn make_empty_blocks(count: u64) -> Vec<Option<StripeBlockBuf>> {
+    let blocks: Vec<Option<StripeBlockBuf>> = Vec.with_capacity<Option<StripeBlockBuf>>(count)
+    for _ in 0u64..count {
+        blocks.push(.None)
+    }
+    blocks
+}
+
+/// Ingests one 0x53 shard packet (or passes through a raw 0x06 frame).
+/// Returns Some(ReassembledFrame) when a frame completes or recovers via Cauchy FEC.
+pub fn StripeReassembler.ingest(mut r: StripeReassembler, pkt: [u8]) -> Option<ReassembledFrame> fails { FecError } {
+    if pkt.len() == 0u64 { fail .Truncated }
+    if pkt[0u64] == WIRE_MAGIC_V8 {
+        let out: Vec<u8> = pkt.to_vec()
+        let hdr: StripeShardHeader = StripeShardHeader {
+            magic: WIRE_MAGIC_V8
+            flags: 0u8
+            k: 1u8
+            m: 0u8
+            shard_idx: 0u8
+            reserved: 0u8
+            shard_len: 0u16
+            epoch: 0u32
+            frame_id: 0u32
+            orig_len: pkt.len().to_u32()
+        }
+        return .Some(ReassembledFrame { data: out, header: hdr, used_fec: false })
+    }
+
+    let hdr: StripeShardHeader = decode_stripe_header(pkt)?
+    if hdr.orig_len == 0u32 {
+        fail .InvalidHeader
+    }
+    if hdr.orig_len.to_u64() > STRIPE_MAX_ORIG_LEN {
+        fail .CapacityExceeded
+    }
+    r.stats.shards_received += 1u64
+    if is_stale_frame(r, hdr.epoch, hdr.frame_id) {
+        r.stats.stale_dropped_shards += 1u64
+        return .None
+    }
+
+    let block_count: u64 = stripe_block_count(hdr)
+    let block_idx: u64 = stripe_block_idx(hdr)
+    if block_idx >= block_count { fail .InvalidBlockIndex }
+
+    let fb_idx: u64 = match find_inflight_index(r, hdr.epoch, hdr.frame_id) {
+        .Some(idx) => idx
+        .None => {
+            if r.inflight.len() >= REASSEMBLER_MAX_INFLIGHT {
+                evict_oldest_inflight(mut r)
+            }
+            let fb: StripeFrameBuf = StripeFrameBuf {
+                epoch: hdr.epoch
+                frame_id: hdr.frame_id
+                orig_len: hdr.orig_len.to_u64()
+                is_key: (hdr.flags & STRIPE_FLAG_IS_KEY) != 0u8
+                block_count: block_count
+                blocks_done: 0u64
+                used_fec: false
+                blocks: make_empty_blocks(block_count)
+            }
+            let new_idx: u64 = r.inflight.len()
+            r.inflight.push(move fb)
+            new_idx
+        }
+    }
+
+    if r.inflight[fb_idx].block_count != block_count {
+        fail .MismatchedBlockCount
+    }
+    if r.inflight[fb_idx].orig_len != hdr.orig_len.to_u64() {
+        fail .MismatchedShardGeometry
+    }
+
+    let payload_end: u64 = STRIPE_HEADER_LEN + hdr.shard_len.to_u64()
+    let payload: [u8] = pkt[STRIPE_HEADER_LEN..payload_end]
+    let k: u64 = hdr.k.to_u64()
+    let m: u64 = hdr.m.to_u64()
+    let slen: u64 = hdr.shard_len.to_u64()
+
+    let bb_opt: Option<StripeBlockBuf> = std.mem.replace(mut r.inflight[fb_idx].blocks[block_idx], .None)
+    let bb: StripeBlockBuf = match move bb_opt {
+        .Some(existing) => existing
+        .None => StripeBlockBuf {
+            k: k
+            m: m
+            shard_len: slen
+            present_mask: 0u32
+            present_cnt: 0u64
+            shards_flat: Vec.filled<u8>((k + m) * slen, 0u8)
+            done: false
+            recovered: Vec.new<u8>()
+        }
+    }
+
+    if bb.done {
+        let _ = std.mem.replace(mut r.inflight[fb_idx].blocks[block_idx], .Some(move bb))
+        return .None
+    }
+    if bb.k != k || bb.m != m || bb.shard_len != slen {
+        let _ = std.mem.replace(mut r.inflight[fb_idx].blocks[block_idx], .Some(move bb))
+        fail .MismatchedShardGeometry
+    }
+
+    let bit: u32 = 1u32 << hdr.shard_idx.to_u32()
+    if (bb.present_mask & bit) != 0u32 {
+        let _ = std.mem.replace(mut r.inflight[fb_idx].blocks[block_idx], .Some(move bb))
+        return .None
+    }
+
+    let off: u64 = hdr.shard_idx.to_u64() * slen
+    let _ = std.slice.copy_from<u8>(mut bb.shards_flat[off..off + slen], payload)
+    bb.present_mask = bb.present_mask | bit
+    bb.present_cnt += 1u64
+
+    if bb.present_cnt < bb.k {
+        let _ = std.mem.replace(mut r.inflight[fb_idx].blocks[block_idx], .Some(move bb))
+        return .None
+    }
+
+    let data_mask: u32 = if bb.k >= 32u64 { 0xffff_ffffu32 } else { (1u32 << bb.k.to_u32()) - 1u32 }
+    if (bb.present_mask & data_mask) != data_mask {
+        r.inflight[fb_idx].used_fec = true
+    }
+
+    let rec: Vec<u8> = Vec.filled<u8>(bb.k * slen, 0u8)
+    let _ = cauchy_block_recover(
+        bb.shards_flat.view_of(),
+        bb.present_mask,
+        slen,
+        bb.k.to_u32(),
+        bb.m.to_u32(),
+        mut rec,
+    )?
+    bb.done = true
+    bb.recovered = move rec
+    bb.shards_flat.clear()
+    let _ = std.mem.replace(mut r.inflight[fb_idx].blocks[block_idx], .Some(move bb))
+    r.inflight[fb_idx].blocks_done += 1u64
+
+    if r.inflight[fb_idx].blocks_done < r.inflight[fb_idx].block_count {
+        return .None
+    }
+
+    let done_fb: StripeFrameBuf = match (try r.inflight.swap_remove(fb_idx)) {
+        .Ok(fb) => fb
+        .Err(_) => fail .InvalidHeader
+    }
+    let total_recovered: u64 = 0u64
+    for bi in 0u64..done_fb.blocks.len() {
+        if done_fb.blocks[bi] is .Some(bref) {
+            total_recovered += bref.recovered.len()
+        }
+    }
+    if done_fb.orig_len > total_recovered {
+        fail .Truncated
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(done_fb.orig_len)
+    let remaining: u64 = done_fb.orig_len
+    for bi in 0u64..done_fb.blocks.len() {
+        if remaining == 0u64 { break }
+        if done_fb.blocks[bi] is .Some(bref) {
+            let take: u64 = if bref.recovered.len() > remaining { remaining } else { bref.recovered.len() }
+            for k_i in 0u64..take {
+                out.push(bref.recovered[k_i])
+            }
+            remaining -= take
+        }
+    }
+
+    r.stats.frames_completed += 1u64
+    if done_fb.used_fec {
+        r.stats.fec_recovered_frames += 1u64
+    } else {
+        r.stats.frames_direct += 1u64
+    }
+
+    if !r.has_completed || done_fb.epoch > r.completed_epoch
+        || (done_fb.epoch == r.completed_epoch && fid_diff(done_fb.frame_id, r.highest_completed_fid) > 0i32)
+    {
+        r.has_completed = true
+        r.completed_epoch = done_fb.epoch
+        r.highest_completed_fid = done_fb.frame_id
+    }
+    prune_stale_inflight(mut r)
+    .Some(ReassembledFrame { data: out, header: hdr, used_fec: done_fb.used_fec })
+}

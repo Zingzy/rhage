@@ -1,0 +1,787 @@
+namespace rhage_fec
+
+pub const ADAPTIVE_FEC_DEFAULT_WINDOW_FRAMES: u64 = 64u64
+pub const ADAPTIVE_FEC_DEFAULT_DECAY_CLEAN_FRAMES: u64 = 30u64
+pub const ADAPTIVE_FEC_DEFAULT_MILD_LOSS_MAX: f64 = 0.03f64
+pub const ADAPTIVE_FEC_DEFAULT_MILD_PARITY_RATIO: f64 = 0.15f64
+pub const ADAPTIVE_FEC_DEFAULT_BURST_LOSS_MULTIPLIER: f64 = 2.0f64
+pub const ADAPTIVE_FEC_MAX_SHARDS_PER_FRAME: i32 = 512i32
+
+pub const SCHED_DEFAULT_FPS: u64 = 60u64
+pub const SCHED_DEFAULT_TARGET_SPREAD_US: u64 = 4500u64
+pub const SCHED_DEFAULT_MIN_SPREAD_US: u64 = 1000u64
+pub const SCHED_DEFAULT_FRAME_FRACTION: f64 = 0.45f64
+pub const SCHED_DEFAULT_IMMEDIATE_THRESHOLD: u64 = 2u64
+
+@derive(Copy, Eq)
+pub enum FecFrameClass {
+    Normal
+    Idr
+    Paintover
+    IntraRefresh
+}
+
+@derive(Copy, Eq)
+pub enum FecRegime {
+    Clean
+    Mild
+    Bursty
+}
+
+@derive(Copy)
+pub struct AdaptiveFecConfig {
+    pub window_frames: u64
+    pub decay_clean_frames: u64
+    pub mild_loss_max: f64
+    pub mild_parity_ratio: f64
+    pub burst_loss_multiplier: f64
+}
+
+pub struct FecFeedback {
+    pub frame_id: u32
+    pub shards_sent: i32
+    pub shards_received: i32
+    pub shards_lost: i32
+    pub max_burst: i32
+    pub outcomes: Vec<bool>
+    pub rtt_ms: f64
+    pub jitter_ms: f64
+}
+
+@derive(Copy)
+pub struct FecPlan {
+    pub class: FecFrameClass
+    pub regime: FecRegime
+    pub block_count: u64
+    pub data_shards: u64
+    pub parity_shards: u64
+    pub max_data_per_block: u64
+    pub overhead_ratio: f64
+}
+
+pub struct AdaptiveFecStats {
+    pub window_loss_rate: f64
+    pub effective_loss_rate: f64
+    pub effective_burst: f64
+    pub max_observed_burst: i32
+    pub avg_rtt_ms: f64
+    pub min_rtt_ms: f64
+    pub jitter_ms: f64
+    pub clean_streak: u64
+    pub regime: FecRegime
+    pub frames_encoded: u64
+    pub total_data_shards: u64
+    pub total_parity_shards: u64
+    pub overhead_pct: f64
+}
+
+pub struct EncodedAdaptiveFrame {
+    pub packets: Vec<Vec<u8>>
+    pub plan: FecPlan
+}
+
+pub struct ScheduledShard {
+    pub packet: Vec<u8>
+    pub offset_us: u64
+    pub block_idx: u64
+    pub shard_idx: u8
+    pub is_parity: bool
+}
+
+@derive(Copy)
+priv struct FecWindowSample {
+    sent: i32
+    lost: i32
+    max_burst: i32
+}
+
+/// Burst-aware Gilbert-Elliott / sliding-window adaptive Cauchy FEC controller.
+/// Fast 1-frame attack on loss, slow 30-clean-frame exponential decay on recovery.
+pub struct AdaptiveFecController {
+    cfg: AdaptiveFecConfig
+    decay_factor: f64
+    window: Vec<FecWindowSample>
+    win_idx: u64
+    win_count: u64
+    win_sent: i64
+    win_lost: i64
+    active_burst_run: i64
+    effective_loss: f64
+    effective_burst: f64
+    max_observed_burst: i32
+    clean_streak: u64
+    has_rtt: bool
+    avg_rtt_ms: f64
+    min_rtt_ms: f64
+    last_rtt_ms: f64
+    jitter_ms: f64
+    frames_encoded: u64
+    total_data_shards: u64
+    total_parity_shards: u64
+}
+
+/// Returns default AdaptiveFecConfig matching pulse fec_adaptive.go.
+pub fn default_adaptive_fec_config() -> AdaptiveFecConfig {
+    AdaptiveFecConfig {
+        window_frames: ADAPTIVE_FEC_DEFAULT_WINDOW_FRAMES
+        decay_clean_frames: ADAPTIVE_FEC_DEFAULT_DECAY_CLEAN_FRAMES
+        mild_loss_max: ADAPTIVE_FEC_DEFAULT_MILD_LOSS_MAX
+        mild_parity_ratio: ADAPTIVE_FEC_DEFAULT_MILD_PARITY_RATIO
+        burst_loss_multiplier: ADAPTIVE_FEC_DEFAULT_BURST_LOSS_MULTIPLIER
+    }
+}
+
+/// Constructs an AdaptiveFecController with safe defaults applied for zero fields.
+pub fn AdaptiveFecController.new(cfg: AdaptiveFecConfig) -> AdaptiveFecController {
+    let wf: u64 = if cfg.window_frames == 0u64 { ADAPTIVE_FEC_DEFAULT_WINDOW_FRAMES } else { cfg.window_frames }
+    let dcf: u64 = if cfg.decay_clean_frames == 0u64 { ADAPTIVE_FEC_DEFAULT_DECAY_CLEAN_FRAMES } else { cfg.decay_clean_frames }
+    let mlm: f64 = if std.f64.is_nan(cfg.mild_loss_max) || std.f64.is_infinite(cfg.mild_loss_max) || cfg.mild_loss_max <= 0.0f64 || cfg.mild_loss_max >= 0.5f64 { ADAPTIVE_FEC_DEFAULT_MILD_LOSS_MAX } else { cfg.mild_loss_max }
+    let mpr: f64 = if std.f64.is_nan(cfg.mild_parity_ratio) || std.f64.is_infinite(cfg.mild_parity_ratio) || cfg.mild_parity_ratio <= 0.0f64 || cfg.mild_parity_ratio > 1.0f64 { ADAPTIVE_FEC_DEFAULT_MILD_PARITY_RATIO } else { cfg.mild_parity_ratio }
+    let blm: f64 = if std.f64.is_nan(cfg.burst_loss_multiplier) || std.f64.is_infinite(cfg.burst_loss_multiplier) || cfg.burst_loss_multiplier <= 0.0f64 { ADAPTIVE_FEC_DEFAULT_BURST_LOSS_MULTIPLIER } else { cfg.burst_loss_multiplier }
+    let norm_cfg: AdaptiveFecConfig = AdaptiveFecConfig {
+        window_frames: wf
+        decay_clean_frames: dcf
+        mild_loss_max: mlm
+        mild_parity_ratio: mpr
+        burst_loss_multiplier: blm
+    }
+    let zero_sample: FecWindowSample = FecWindowSample { sent: 0i32, lost: 0i32, max_burst: 0i32 }
+    AdaptiveFecController {
+        cfg: norm_cfg
+        decay_factor: std.f64.exp(-1.0f64 / dcf.to_f64())
+        window: Vec.filled<FecWindowSample>(wf, zero_sample)
+        win_idx: 0u64
+        win_count: 0u64
+        win_sent: 0i64
+        win_lost: 0i64
+        active_burst_run: 0i64
+        effective_loss: 0.0f64
+        effective_burst: 0.0f64
+        max_observed_burst: 0i32
+        clean_streak: 0u64
+        has_rtt: false
+        avg_rtt_ms: 0.0f64
+        min_rtt_ms: 0.0f64
+        last_rtt_ms: 0.0f64
+        jitter_ms: 0.0f64
+        frames_encoded: 0u64
+        total_data_shards: 0u64
+        total_parity_shards: 0u64
+    }
+}
+
+priv fn window_loss(c: AdaptiveFecController) -> f64 {
+    if c.win_sent <= 0i64 { return 0.0f64 }
+    c.win_lost.to_f64() / c.win_sent.to_f64()
+}
+
+priv fn clamp_frame_shards(v: i32) -> i32 {
+    if v < 0i32 {
+        0i32
+    } else if v > ADAPTIVE_FEC_MAX_SHARDS_PER_FRAME {
+        ADAPTIVE_FEC_MAX_SHARDS_PER_FRAME
+    } else {
+        v
+    }
+}
+
+priv fn sat_add_i64(a: i64, b: i64, cap: i64) -> i64 {
+    if b <= 0i64 { return a }
+    if a >= cap - b { cap } else { a + b }
+}
+
+priv fn current_regime(c: AdaptiveFecController) -> FecRegime {
+    if c.effective_loss <= 0.000001f64 && c.effective_burst <= 0.000001f64 {
+        return .Clean
+    }
+    if c.effective_loss <= c.cfg.mild_loss_max && c.effective_burst < 2.0f64 {
+        return .Mild
+    }
+    .Bursty
+}
+
+priv fn desired_parity_uncapped(c: AdaptiveFecController, k: u64, class: FecFrameClass) -> (u64, FecRegime) {
+    if c.effective_loss <= 0.000001f64 && c.effective_burst <= 0.000001f64 {
+        let m: u64 = match class {
+            .Idr | .Paintover => 1u64
+            _ => 0u64
+        }
+        return (m, .Clean)
+    }
+    if c.effective_loss <= c.cfg.mild_loss_max && c.effective_burst < 2.0f64 {
+        let raw_m: u64 = std.f64.ceil(k.to_f64() * c.cfg.mild_parity_ratio).to_u64()
+        let m: u64 = if raw_m < 1u64 { 1u64 } else { raw_m }
+        return (m, .Mild)
+    }
+    let burst_len_raw: u64 = std.f64.ceil(c.effective_burst).to_u64()
+    let burst_len: u64 = if burst_len_raw < 1u64 { 1u64 } else { burst_len_raw }
+    let by_burst: u64 = burst_len + 1u64
+    let by_rate: u64 = std.f64.ceil(k.to_f64() * c.effective_loss * c.cfg.burst_loss_multiplier).to_u64()
+    let m_max: u64 = if by_burst > by_rate { by_burst } else { by_rate }
+    let m: u64 = if m_max < 1u64 { 1u64 } else { m_max }
+    (m, .Bursty)
+}
+
+priv fn compute_shards_inner(c: AdaptiveFecController, k_in: u64, class: FecFrameClass) -> (u64, u64, FecRegime) {
+    let k: u64 = if k_in < 1u64 {
+        1u64
+    } else if k_in > STRIPE_MAX_SHARDS {
+        STRIPE_MAX_SHARDS
+    } else {
+        k_in
+    }
+    let room: u64 = if k < STRIPE_MAX_SHARDS { STRIPE_MAX_SHARDS - k } else { 0u64 }
+    let max_m_p: u64 = if room < STRIPE_MAX_PARITY { room } else { STRIPE_MAX_PARITY }
+    let max_m: u64 = if k < max_m_p { k } else { max_m_p }
+    let (m_raw, regime) = desired_parity_uncapped(c, k, class)
+    let m: u64 = if m_raw > max_m { max_m } else { m_raw }
+    (k, m, regime)
+}
+
+priv fn max_data_shards_per_block(c: AdaptiveFecController, class: FecFrameClass) -> u64 {
+    let best: u64 = 1u64
+    for k in 1u64..25u64 {
+        let (desired_m, _) = desired_parity_uncapped(c, k, class)
+        let capped_by_k: u64 = if k < STRIPE_MAX_PARITY { k } else { STRIPE_MAX_PARITY }
+        let m: u64 = if desired_m > capped_by_k { capped_by_k } else { desired_m }
+        if k + m <= STRIPE_MAX_SHARDS {
+            best = k
+        }
+    }
+    best
+}
+
+/// Records a clean ACK with zero lost shards.
+pub fn AdaptiveFecController.record_ack(mut c: AdaptiveFecController, frame_id: u32, sent_shards: i32, rtt_ms: f64) {
+    let sent: i32 = if sent_shards <= 0i32 { 1i32 } else { sent_shards }
+    c.record_feedback(FecFeedback {
+        frame_id: frame_id
+        shards_sent: sent
+        shards_received: sent
+        shards_lost: 0i32
+        max_burst: 0i32
+        outcomes: Vec.new<bool>()
+        rtt_ms: rtt_ms
+        jitter_ms: 0.0f64
+    })
+}
+
+/// Records a loss/burst report from a NACK or receiver loss mask.
+pub fn AdaptiveFecController.record_nack(
+    mut c: AdaptiveFecController,
+    frame_id: u32,
+    sent_shards: i32,
+    lost_shards: i32,
+    max_burst: i32,
+    rtt_ms: f64,
+) {
+    let lost_clamped: i32 = if lost_shards < 0i32 { 0i32 } else { lost_shards }
+    let sent_base: i32 = if sent_shards <= 0i32 {
+        if lost_clamped > 1i32 { lost_clamped } else { 1i32 }
+    } else {
+        sent_shards
+    }
+    let lost: i32 = if lost_clamped > sent_base { sent_base } else { lost_clamped }
+    c.record_feedback(FecFeedback {
+        frame_id: frame_id
+        shards_sent: sent_base
+        shards_received: sent_base - lost
+        shards_lost: lost
+        max_burst: max_burst
+        outcomes: Vec.new<bool>()
+        rtt_ms: rtt_ms
+        jitter_ms: 0.0f64
+    })
+}
+
+/// Ingests an exact transmission-order shard loss sequence (true = lost).
+pub fn AdaptiveFecController.record_packet_outcomes(
+    mut c: AdaptiveFecController,
+    frame_id: u32,
+    move outcomes: Vec<bool>,
+    rtt_ms: f64,
+) {
+    if outcomes.len() == 0u64 { return }
+    c.record_feedback(FecFeedback {
+        frame_id: frame_id
+        shards_sent: 0i32
+        shards_received: 0i32
+        shards_lost: 0i32
+        max_burst: 0i32
+        outcomes: outcomes
+        rtt_ms: rtt_ms
+        jitter_ms: 0.0f64
+    })
+}
+
+/// Updates sliding-window loss rate, consecutive burst tracker, and RTT/jitter estimators.
+pub fn AdaptiveFecController.record_feedback(mut c: AdaptiveFecController, fb: FecFeedback) {
+    let sent: i32 = 0i32
+    let lost: i32 = 0i32
+    let frame_burst: i32 = 0i32
+
+    if fb.outcomes.len() > 0u64 {
+        let max_n: u64 = ADAPTIVE_FEC_MAX_SHARDS_PER_FRAME.to_u64()
+        let count: u64 = if fb.outcomes.len() > max_n { max_n } else { fb.outcomes.len() }
+        sent = count.to_i32()
+        for i in 0u64..count {
+            if fb.outcomes[i] {
+                lost += 1i32
+                c.active_burst_run = sat_add_i64(c.active_burst_run, 1i64, 2_147_483_647i64)
+                if c.active_burst_run > frame_burst.to_i64() {
+                    frame_burst = c.active_burst_run.to_i32()
+                }
+            } else {
+                c.active_burst_run = 0i64
+            }
+        }
+        let fb_burst: i32 = clamp_frame_shards(fb.max_burst)
+        if fb_burst > frame_burst {
+            frame_burst = fb_burst
+        }
+    } else {
+        sent = clamp_frame_shards(fb.shards_sent)
+        let fb_lost: i32 = clamp_frame_shards(fb.shards_lost)
+        let fb_recv: i32 = clamp_frame_shards(fb.shards_received)
+        if fb_lost > 0i32 {
+            lost = fb_lost
+        } else if fb_recv > 0i32 && fb_recv < sent {
+            lost = sent - fb_recv
+        }
+        if sent == 0i32 && lost > 0i32 { sent = lost }
+        if lost > sent { lost = sent }
+        frame_burst = clamp_frame_shards(fb.max_burst)
+        if lost > 0i32 && frame_burst <= 0i32 { frame_burst = 1i32 }
+        if lost > 0i32 && frame_burst > lost { frame_burst = lost }
+        if lost == 0i32 {
+            c.active_burst_run = 0i64
+        } else if lost == sent {
+            c.active_burst_run = sat_add_i64(c.active_burst_run, lost.to_i64(), 2_147_483_647i64)
+            if c.active_burst_run > frame_burst.to_i64() {
+                frame_burst = c.active_burst_run.to_i32()
+            }
+        } else {
+            c.active_burst_run = 0i64
+        }
+    }
+
+    if fb.rtt_ms > 0.0f64 && !std.f64.is_nan(fb.rtt_ms) && !std.f64.is_infinite(fb.rtt_ms) {
+        if !c.has_rtt {
+            c.has_rtt = true
+            c.avg_rtt_ms = fb.rtt_ms
+            c.min_rtt_ms = fb.rtt_ms
+            c.last_rtt_ms = fb.rtt_ms
+        } else {
+            let delta: f64 = std.f64.abs(fb.rtt_ms - c.last_rtt_ms)
+            c.jitter_ms = c.jitter_ms + (delta - c.jitter_ms) / 16.0f64
+            c.avg_rtt_ms = 0.875f64 * c.avg_rtt_ms + 0.125f64 * fb.rtt_ms
+            if fb.rtt_ms < c.min_rtt_ms { c.min_rtt_ms = fb.rtt_ms }
+            c.last_rtt_ms = fb.rtt_ms
+        }
+    }
+    if fb.jitter_ms > 0.0f64 && !std.f64.is_nan(fb.jitter_ms) && !std.f64.is_infinite(fb.jitter_ms) {
+        if c.jitter_ms == 0.0f64 {
+            c.jitter_ms = fb.jitter_ms
+        } else {
+            c.jitter_ms = 0.75f64 * c.jitter_ms + 0.25f64 * fb.jitter_ms
+        }
+    }
+
+    if sent <= 0i32 { return }
+
+    if c.win_count == c.window.len() {
+        let evicted: FecWindowSample = c.window[c.win_idx]
+        let ev_sent: i64 = evicted.sent.to_i64()
+        let ev_lost: i64 = evicted.lost.to_i64()
+        c.win_sent = if c.win_sent > ev_sent { c.win_sent - ev_sent } else { 0i64 }
+        c.win_lost = if c.win_lost > ev_lost { c.win_lost - ev_lost } else { 0i64 }
+    } else {
+        c.win_count += 1u64
+    }
+    c.window[c.win_idx] = FecWindowSample { sent: sent, lost: lost, max_burst: frame_burst }
+    c.win_idx = (c.win_idx + 1u64) % c.window.len()
+    c.win_sent = sat_add_i64(c.win_sent, sent.to_i64(), 1_000_000_000_000i64)
+    c.win_lost = sat_add_i64(c.win_lost, lost.to_i64(), 1_000_000_000_000i64)
+
+    let win_loss: f64 = window_loss(c)
+    let frame_loss: f64 = lost.to_f64() / sent.to_f64()
+
+    if lost > 0i32 || frame_burst > 0i32 {
+        c.clean_streak = 0u64
+        if frame_burst > c.max_observed_burst {
+            c.max_observed_burst = frame_burst
+        }
+        let target_loss: f64 = std.f64.max(frame_loss, win_loss)
+        if target_loss >= c.effective_loss {
+            c.effective_loss = target_loss
+        } else {
+            c.effective_loss = std.f64.max(win_loss, 0.90f64 * c.effective_loss + 0.10f64 * target_loss)
+        }
+        let fb_f: f64 = frame_burst.to_f64()
+        if fb_f >= c.effective_burst {
+            c.effective_burst = fb_f
+        } else {
+            c.effective_burst = std.f64.max(fb_f, c.effective_burst * c.decay_factor)
+        }
+        return
+    }
+
+    c.clean_streak += 1u64
+    if c.clean_streak >= c.cfg.decay_clean_frames {
+        c.effective_loss = 0.0f64
+        c.effective_burst = 0.0f64
+        return
+    }
+    c.effective_loss = c.effective_loss * c.decay_factor
+    c.effective_burst = c.effective_burst * c.decay_factor
+    if c.effective_loss < 0.002f64 && c.effective_burst < 0.5f64 {
+        c.effective_loss = 0.0f64
+        c.effective_burst = 0.0f64
+    }
+}
+
+/// Returns (data_shards_k, parity_shards_m) for a single Cauchy block.
+pub fn AdaptiveFecController.compute_shards(c: AdaptiveFecController, data_shards: u64, class: FecFrameClass) -> (u64, u64) {
+    let (k, m, _) = compute_shards_inner(c, data_shards, class)
+    (k, m)
+}
+
+/// Computes the multi-block Cauchy shard plan for a frame of frame_bytes length.
+pub fn AdaptiveFecController.plan_frame(c: AdaptiveFecController, frame_bytes: u64, class: FecFrameClass) -> FecPlan {
+    if frame_bytes == 0u64 {
+        return FecPlan {
+            class: class
+            regime: current_regime(c)
+            block_count: 0u64
+            data_shards: 0u64
+            parity_shards: 0u64
+            max_data_per_block: 0u64
+            overhead_ratio: 0.0f64
+        }
+    }
+    let max_k: u64 = max_data_shards_per_block(c, class)
+    let max_block_bytes: u64 = max_k * UDP_FEC_ALIGNED_SHARD_MAX
+    let raw_blocks: u64 = (frame_bytes + max_block_bytes - 1u64) / max_block_bytes
+    let block_count: u64 = if raw_blocks > UDP_FEC_MAX_BLOCKS { UDP_FEC_MAX_BLOCKS } else { raw_blocks }
+    let total_k: u64 = 0u64
+    let total_m: u64 = 0u64
+    let regime: FecRegime = .Clean
+    for b in 0u64..block_count {
+        let start: u64 = b * max_block_bytes
+        let end: u64 = if start + max_block_bytes > frame_bytes { frame_bytes } else { start + max_block_bytes }
+        let raw_k: u64 = (end - start + UDP_FEC_ALIGNED_SHARD_MAX - 1u64) / UDP_FEC_ALIGNED_SHARD_MAX
+        let k: u64 = if raw_k < 1u64 { 1u64 } else if raw_k > max_k { max_k } else { raw_k }
+        let (bk, bm, br) = compute_shards_inner(c, k, class)
+        total_k += bk
+        total_m += bm
+        regime = br
+    }
+    let overhead: f64 = if total_k > 0u64 { total_m.to_f64() / total_k.to_f64() } else { 0.0f64 }
+    FecPlan {
+        class: class
+        regime: regime
+        block_count: block_count
+        data_shards: total_k
+        parity_shards: total_m
+        max_data_per_block: max_k
+        overhead_ratio: overhead
+    }
+}
+
+/// Encodes raw_wire into MTU-safe 0x53 datagrams using the active adaptive Cauchy budget.
+pub fn AdaptiveFecController.encode_frame(
+    mut c: AdaptiveFecController,
+    raw_wire: [u8],
+    epoch: u32,
+    frame_id: u32,
+    class: FecFrameClass,
+) -> EncodedAdaptiveFrame fails { FecError } {
+    let total_len: u64 = raw_wire.len()
+    if total_len == 0u64 { fail .Truncated }
+    let max_k: u64 = max_data_shards_per_block(c, class)
+    let max_block_bytes: u64 = max_k * UDP_FEC_ALIGNED_SHARD_MAX
+    let block_count: u64 = (total_len + max_block_bytes - 1u64) / max_block_bytes
+    if block_count > UDP_FEC_MAX_BLOCKS { fail .CapacityExceeded }
+
+    let total_k: u64 = 0u64
+    let total_m: u64 = 0u64
+    let regime: FecRegime = .Clean
+    let is_key: bool = class is .Idr
+    let all_pkts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+    for b in 0u64..block_count {
+        let start: u64 = b * max_block_bytes
+        let end: u64 = if start + max_block_bytes > total_len { total_len } else { start + max_block_bytes }
+        let raw_k: u64 = (end - start + UDP_FEC_ALIGNED_SHARD_MAX - 1u64) / UDP_FEC_ALIGNED_SHARD_MAX
+        let k: u64 = if raw_k < 1u64 { 1u64 } else if raw_k > max_k { max_k } else { raw_k }
+        let (bk, bm, br) = compute_shards_inner(c, k, class)
+        let pkts: Vec<Vec<u8>> = encode_stripe_block_shards(
+            raw_wire[start..end],
+            epoch,
+            frame_id,
+            total_len.to_u32(),
+            is_key,
+            bk,
+            bm,
+            b,
+            block_count,
+            STRIPE_FLAG_UDP_FEC,
+        )?
+        Vec.append_move(mut all_pkts, move pkts)
+        total_k += bk
+        total_m += bm
+        regime = br
+    }
+
+    c.frames_encoded += 1u64
+    c.total_data_shards += total_k
+    c.total_parity_shards += total_m
+    let overhead: f64 = if total_k > 0u64 { total_m.to_f64() / total_k.to_f64() } else { 0.0f64 }
+    let plan: FecPlan = FecPlan {
+        class: class
+        regime: regime
+        block_count: block_count
+        data_shards: total_k
+        parity_shards: total_m
+        max_data_per_block: max_k
+        overhead_ratio: overhead
+    }
+    EncodedAdaptiveFrame { packets: all_pkts, plan: plan }
+}
+
+/// Encodes raw_wire with adaptive Cauchy FEC and interleaves shards across blocks.
+pub fn AdaptiveFecController.encode_frame_interleaved(
+    mut c: AdaptiveFecController,
+    raw_wire: [u8],
+    epoch: u32,
+    frame_id: u32,
+    class: FecFrameClass,
+) -> EncodedAdaptiveFrame fails { FecError } {
+    let enc: EncodedAdaptiveFrame = c.encode_frame(raw_wire, epoch, frame_id, class)?
+    let interleaved: Vec<Vec<u8>> = interleave_shards(enc.packets)
+    EncodedAdaptiveFrame { packets: interleaved, plan: enc.plan }
+}
+
+/// Returns snapshot of adaptive FEC telemetry.
+pub fn AdaptiveFecController.stats(c: AdaptiveFecController) -> AdaptiveFecStats {
+    let overhead_pct: f64 = if c.total_data_shards > 0u64 {
+        c.total_parity_shards.to_f64() * 100.0f64 / c.total_data_shards.to_f64()
+    } else {
+        0.0f64
+    }
+    AdaptiveFecStats {
+        window_loss_rate: window_loss(c)
+        effective_loss_rate: c.effective_loss
+        effective_burst: c.effective_burst
+        max_observed_burst: c.max_observed_burst
+        avg_rtt_ms: c.avg_rtt_ms
+        min_rtt_ms: c.min_rtt_ms
+        jitter_ms: c.jitter_ms
+        clean_streak: c.clean_streak
+        regime: current_regime(c)
+        frames_encoded: c.frames_encoded
+        total_data_shards: c.total_data_shards
+        total_parity_shards: c.total_parity_shards
+        overhead_pct: overhead_pct
+    }
+}
+
+priv fn interleave_data_and_parity(move data_pkts: Vec<Vec<u8>>, move parity_pkts: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let k: u64 = data_pkts.len()
+    let m: u64 = parity_pkts.len()
+    if m == 0u64 { return data_pkts }
+    if k == 0u64 { return parity_pkts }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(k + m)
+    let di: u64 = 0u64
+    let pi: u64 = 0u64
+    data_pkts.reverse()
+    parity_pkts.reverse()
+    while out.len() < k + m {
+        if di < k && (pi >= m || (di + 1u64) * m <= (pi + 1u64) * k) {
+            if (try data_pkts.pop()).ok() is .Some(p) {
+                out.push(move p)
+            }
+            di += 1u64
+        } else if pi < m {
+            if (try parity_pkts.pop()).ok() is .Some(p) {
+                out.push(move p)
+            }
+            pi += 1u64
+        }
+    }
+    out
+}
+
+/// Spreads parity shards uniformly across data shards and round-robins across Cauchy blocks.
+pub fn interleave_shards(move pkts: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let n: u64 = pkts.len()
+    if n <= 2u64 { return pkts }
+
+    let data_by_block: Vec<Vec<Vec<u8>>> = Vec.new<Vec<Vec<u8>>>()
+    let parity_by_block: Vec<Vec<Vec<u8>>> = Vec.new<Vec<Vec<u8>>>()
+    let fallback: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for _ in 0u64..UDP_FEC_MAX_BLOCKS {
+        data_by_block.push(Vec.new<Vec<u8>>())
+        parity_by_block.push(Vec.new<Vec<u8>>())
+    }
+
+    pkts.reverse()
+    let max_block_idx: u64 = 0u64
+    while (try pkts.pop()).ok() is .Some(pkt) {
+        let hdr_res: Result<StripeShardHeader, FecError> = try decode_stripe_header(pkt.view_of())
+        match hdr_res {
+            .Ok(hdr) => {
+                let b_idx: u64 = stripe_block_idx(hdr)
+                if b_idx >= UDP_FEC_MAX_BLOCKS {
+                    fallback.push(move pkt)
+                } else {
+                    if b_idx > max_block_idx { max_block_idx = b_idx }
+                    if (hdr.flags & STRIPE_FLAG_PARITY) != 0u8 {
+                        parity_by_block[b_idx].push(move pkt)
+                    } else {
+                        data_by_block[b_idx].push(move pkt)
+                    }
+                }
+            }
+            .Err(_) => fallback.push(move pkt)
+        }
+    }
+
+    let block_count: u64 = max_block_idx + 1u64
+    let per_block: Vec<Vec<Vec<u8>>> = Vec.with_capacity<Vec<Vec<u8>>>(block_count)
+    let max_len: u64 = 0u64
+    for b in 0u64..block_count {
+        let d_vec: Vec<Vec<u8>> = std.mem.take(mut data_by_block[b])
+        let p_vec: Vec<Vec<u8>> = std.mem.take(mut parity_by_block[b])
+        let merged: Vec<Vec<u8>> = interleave_data_and_parity(move d_vec, move p_vec)
+        if merged.len() > max_len { max_len = merged.len() }
+        merged.reverse()
+        per_block.push(move merged)
+    }
+
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
+    for _pos in 0u64..max_len {
+        for b in 0u64..block_count {
+            if (try per_block[b].pop()).ok() is .Some(p) {
+                out.push(move p)
+            }
+        }
+    }
+    Vec.append_move(mut out, move fallback)
+    out
+}
+
+/// Interleaves pkts and computes transmit-time offsets (us) bounded by 45% of frame_interval_us.
+pub fn plan_shard_schedule(
+    move pkts: Vec<Vec<u8>>,
+    frame_interval_us: u64,
+    estimated_fade_ms: f64,
+) -> Vec<ScheduledShard> {
+    let interleaved: Vec<Vec<u8>> = interleave_shards(move pkts)
+    let n: u64 = interleaved.len()
+    if n == 0u64 { return Vec.new<ScheduledShard>() }
+    let interval_us: u64 = if frame_interval_us == 0u64 {
+        1_000_000u64 / SCHED_DEFAULT_FPS
+    } else {
+        frame_interval_us
+    }
+    let max_spread: u64 = (interval_us.to_f64() * SCHED_DEFAULT_FRAME_FRACTION).to_u64()
+    let spread: u64 = 0u64
+    if n > SCHED_DEFAULT_IMMEDIATE_THRESHOLD && max_spread > 0u64 {
+        let target: u64 = SCHED_DEFAULT_TARGET_SPREAD_US
+        if estimated_fade_ms > 0.0f64 {
+            let fade_spread: u64 = (estimated_fade_ms * 330.0f64).to_u64()
+            if fade_spread > target { target = fade_spread }
+        }
+        if target < SCHED_DEFAULT_MIN_SPREAD_US { target = SCHED_DEFAULT_MIN_SPREAD_US }
+        if target > max_spread { target = max_spread }
+        spread = target
+    }
+
+    let out: Vec<ScheduledShard> = Vec.with_capacity<ScheduledShard>(n)
+    interleaved.reverse()
+    let i: u64 = 0u64
+    while (try interleaved.pop()).ok() is .Some(pkt) {
+        let off: u64 = if n > 1u64 && spread > 0u64 {
+            (spread * i) / (n - 1u64)
+        } else {
+            0u64
+        }
+        let block_idx: u64 = 0u64
+        let shard_idx: u8 = 0u8
+        let is_parity: bool = false
+        if (try decode_stripe_header(pkt.view_of())).ok() is .Some(hdr) {
+            block_idx = stripe_block_idx(hdr)
+            shard_idx = hdr.shard_idx
+            is_parity = (hdr.flags & STRIPE_FLAG_PARITY) != 0u8
+        }
+        out.push(ScheduledShard {
+            packet: move pkt
+            offset_us: off
+            block_idx: block_idx
+            shard_idx: shard_idx
+            is_parity: is_parity
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Bounded receiver dejitter playout smoother (capped at max_cushion_ms, default 16 ms).
+pub struct AdaptivePlayoutPacer {
+    max_cushion_ms: f64
+    min_lat_ms: f64
+    has_min: bool
+    ring: [f64; 32]
+    ring_idx: u64
+    ring_count: u64
+    last_disp_ms: f64
+    has_disp: bool
+}
+
+pub fn AdaptivePlayoutPacer.new(max_cushion_ms: f64) -> AdaptivePlayoutPacer {
+    let cap: f64 = if max_cushion_ms <= 0.0f64 { 16.0f64 } else { max_cushion_ms }
+    AdaptivePlayoutPacer {
+        max_cushion_ms: cap
+        min_lat_ms: 0.0f64
+        has_min: false
+        ring: [0.0f64; 32]
+        ring_idx: 0u64
+        ring_count: 0u64
+        last_disp_ms: 0.0f64
+        has_disp: false
+    }
+}
+
+/// Computes smoothed monotonic display timestamp (ms) for a frame generated at gen_ms and decoded at arrive_ms.
+pub fn AdaptivePlayoutPacer.schedule_display(mut p: AdaptivePlayoutPacer, gen_ms: f64, arrive_ms: f64) -> f64 {
+    let lat: f64 = if arrive_ms > gen_ms { arrive_ms - gen_ms } else { 0.0f64 }
+    if !p.has_min || lat < p.min_lat_ms {
+        p.min_lat_ms = lat
+        p.has_min = true
+    } else {
+        p.min_lat_ms = p.min_lat_ms + 0.002f64 * (lat - p.min_lat_ms)
+    }
+    let excess: f64 = if lat > p.min_lat_ms { lat - p.min_lat_ms } else { 0.0f64 }
+    p.ring[p.ring_idx] = excess
+    p.ring_idx = (p.ring_idx + 1u64) % 32u64
+    if p.ring_count < 32u64 { p.ring_count += 1u64 }
+
+    let cushion: f64 = 0.0f64
+    if p.ring_count >= 4u64 {
+        let tmp: [f64; 32] = p.ring
+        let n: u64 = p.ring_count
+        std.slice.sort_f64(mut tmp[0u64..n])
+        let idx_raw: u64 = (n * 9u64 + 9u64) / 10u64
+        let idx: u64 = if idx_raw >= n { n - 1u64 } else { idx_raw }
+        cushion = if tmp[idx] > p.max_cushion_ms { p.max_cushion_ms } else { tmp[idx] }
+    }
+    let target_disp: f64 = gen_ms + p.min_lat_ms + cushion
+    let disp: f64 = if target_disp > arrive_ms { target_disp } else { arrive_ms }
+    if p.has_disp && disp < p.last_disp_ms {
+        disp = p.last_disp_ms
+    }
+    p.last_disp_ms = disp
+    p.has_disp = true
+    disp
+}

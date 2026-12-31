@@ -1,0 +1,15 @@
+.git
+.github
+bin
+dist
+node_modules
+test-output
+tmp
+*.pem
+*.key
+.env
+.env.*
+.DS_Store
+.blood
+docs
+tests

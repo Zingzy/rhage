@@ -282,9 +282,11 @@ test "end-to-end WebTransport over QUIC/H3 with uni welcome, bidi echo, 1150B FE
         let info_stream: Option<u64> = .None
 
         let iter: u64 = 0
+        let sim_t = now
         while iter < 400 && !(got_welcome && got_bidi_echo && got_fec_dgram && got_stun_reply && got_info_200) {
             iter += 1
-            let t = std.sys.Clock.now()
+            sim_t += 1_000_000
+            let t = sim_t
             let w = std.sys.Clock.wall()
             if !sent_wt {
                 if cli.http.peer() is .Some(_) {
@@ -959,8 +961,10 @@ test "wt-punch body cap (413), close_session decrements active_sessions, send_da
         let opened_conn: Option<(u64, u64)> = .None
         let got_flushed_dg = false
 
-        for _ in 0..240u64 {
-            let t = std.sys.Clock.now()
+        let sim_t = now
+        for _ in 0..400u64 {
+            sim_t += 1_000_000
+            let t = sim_t
             let w = std.sys.Clock.wall()
             if !sent_reqs && cli.http.peer() is .Some(_) {
                 let _ = cli.http.connect_session("localhost:${srv.port()}", "/wt", [])?

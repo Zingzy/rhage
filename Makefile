@@ -16,18 +16,8 @@ PARITY_TOKEN ?=
 help: ## Show available targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-test-core: ## Run pure Blood unit/sim/property tests (<1s)
-	@pkgs=""; \
-	for p in $(PURE_PKGS); do \
-		if [ -f "$$p/package.blood" ]; then pkgs="$$pkgs $$p"; fi; \
-	done; \
-	if [ -z "$$pkgs" ]; then \
-		echo "test-core: no pure package manifests found under $(PURE_PKGS)" >&2; exit 1; \
-	fi; \
-	for p in $$pkgs; do \
-		echo "==> blood test $$p"; \
-		(cd "$$p" && blood test) || exit 1; \
-	done
+test-core: ## Run cross-platform Blood core + WebTransport unit/sim tests
+	blood test rhage_proto rhage_fec rhage_flow rhage.ws_server rhage_webtransport
 
 test-sdk: ## Run canonical Web SDK verification suite (14 checks)
 	node web/test-sdk.mjs

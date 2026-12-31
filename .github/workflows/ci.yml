@@ -173,7 +173,7 @@ jobs:
       - name: Run capture_linux tests (if present)
         run: |
           if [ -f packages/capture_linux/package.blood ]; then
-            xvfb-run -a bash -c 'cd packages/capture_linux && blood test'
+            xvfb-run -a bash -c 'blood test rhage_capture_linux'
           fi
 
   macos:
@@ -192,7 +192,7 @@ jobs:
       - name: Run capture_macos tests (if present)
         run: |
           if [ -f packages/capture_macos/package.blood ]; then
-            (cd packages/capture_macos && blood test)
+            blood test rhage_capture_macos
           fi
 
   docker:

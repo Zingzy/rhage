@@ -1,0 +1,288 @@
+namespace rhage_flow
+
+test "flow_controller_gating_crf_and_stalled_isolation" {
+    let fc: FlowController = FlowController.new()
+    // Seed baseline RTT = 10ms on viewer 1.
+    fc.on_frame_sent(1u64, 1u32, 1u32, 10000u64, 0u64)
+    fc.on_frame_ack(1u64, 1u32, 1u32, 10_000u64)
+    assert fc.flow_ok(20_000u64, 16.667f64)
+    assert fc.effective_crf_delta(20_000u64) == 0.0f32
+
+    // Queue 4 frames and stall > 130ms -> flow_ok returns false and CRF delta steps up.
+    for fid in 2u32..6u32 {
+        fc.on_frame_sent(1u64, 1u32, fid, 15000u64, 20_000u64 + fid.to_u64() * 16_000u64)
+    }
+    assert !fc.flow_ok(220_000u64, 16.667f64)
+    let d1: f32 = fc.effective_crf_delta(300_000u64)
+    assert d1 >= 1.0f32
+
+    // Paused viewer is ignored by gate.
+    fc.set_client_paused(1u64, true)
+    assert fc.flow_ok(220_000u64, 16.667f64)
+    fc.set_client_paused(1u64, false)
+
+    // Healthy viewer 2 keeps flow open when viewer 1 stalls past 1.2s; past 2s viewer 1 resets.
+    fc.on_frame_sent(1u64, 1u32, 10u32, 10000u64, 100_000u64)
+    fc.on_frame_sent(1u64, 1u32, 11u32, 10000u64, 100_000u64)
+    fc.on_frame_sent(1u64, 1u32, 12u32, 10000u64, 100_000u64)
+    fc.on_frame_sent(2u64, 1u32, 1u32, 10000u64, 2_300_000u64)
+    fc.on_frame_ack(2u64, 1u32, 1u32, 2_310_000u64)
+    assert fc.flow_ok(2_320_000u64, 16.667f64)
+    assert fc.stats().stalled_resets >= 1u64
+    fc.remove_client(2u64)
+    assert fc.stats().tracked_clients == 1u64
+
+    // ScreenWaitTracker state machine.
+    let wt: ScreenWaitTracker = ScreenWaitTracker.new(100_000u64)
+    assert wt.poll_change(0u64, 110_000u64, 200_000u64) is .Pending { .. }
+    let seq: u64 = wt.record_change(120_000u64)
+    assert seq == 1u64
+    assert wt.poll_change(0u64, 125_000u64, 200_000u64) is .Ready { changed: true, seq: 1u64 }
+    assert wt.poll_idle(0u64, 120_000u64, 200_000u64, 300_000u64, 500_000u64) is .Pending { .. }
+    assert wt.poll_idle(0u64, 120_000u64, 420_000u64, 300_000u64, 500_000u64) is .Ready { changed: true, seq: 1u64 }
+}
+
+test "packet_pacer_spread_backoff_and_preempt" {
+    let p: PacketPacer = PacketPacer.new(default_pacer_config())
+    let g0: u64 = p.generation()
+    // <= 2 packets send immediately with 0 spread.
+    let .Some(imm) = p.plan_burst(g0, 2u64, 2200u64) else {
+        assert false
+        return
+    }
+    assert imm.immediate && imm.spread_us == 0u64
+
+    // 10 packets spread across <= 4500us (45% of 16.6ms).
+    let .Some(sp) = p.plan_burst(g0, 10u64, 11400u64) else {
+        assert false
+        return
+    }
+    assert !sp.immediate && sp.offsets_us.len() == 10u64
+    assert sp.offsets_us[0u64] == 0u64
+    assert sp.offsets_us[9u64] == sp.spread_us
+    assert sp.spread_us <= 7500u64
+
+    // Loss reduces target bitrate; clean ramps back up.
+    let bps0: i64 = p.stats().target_bitrate_bps
+    p.on_loss_feedback(0.2f64, 110.0f64, 8_000_000i64)
+    let bps1: i64 = p.stats().target_bitrate_bps
+    assert bps1 < bps0
+
+    // Preemption cancels stale generation.
+    let g1: u64 = p.preempt()
+    assert g1 > g0
+    assert p.plan_burst(g0, 4u64, 4000u64).is_none()
+    assert p.stats().preempted_bursts == 1u64
+}
+
+test "adaptive_scale_retina_step_down_and_settle_snapback" {
+    let (sw, sh) = compute_adaptive_step_down_dims(3024i32, 1964i32)
+    assert sw == 2560i32 && sh == 1664i32
+
+    let ac: AdaptiveScaleController = AdaptiveScaleController.new(AdaptiveScaleConfig {
+        enabled: true
+        native_width: 3024i32
+        native_height: 1964i32
+        scaled_width: 0i32
+        scaled_height: 0i32
+        high_encode_ms: 7.4f64
+        settle_duration_us: 180_000u64
+        trigger_frames: 4u64
+    })
+
+    let stepped: bool = false
+    for i in 0u64..4u64 {
+        let dec: ScaleDecision = ac.observe_encode(i * 16_000u64, 9.0f64, 80.0f32, true)
+        if dec.changed {
+            assert dec.scaled_down && dec.width == 2560i32 && dec.height == 1664i32
+            stepped = true
+        }
+    }
+    assert stepped
+
+    // Idle for 180ms snaps right back to full Retina.
+    let d_wait: ScaleDecision = ac.observe_idle(100_000u64)
+    assert !d_wait.changed && d_wait.scaled_down
+    let d_back: ScaleDecision = ac.observe_idle(290_000u64)
+    assert d_back.changed && !d_back.scaled_down && d_back.width == 3024i32 && d_back.height == 1964i32
+    assert ac.stats().switches == 2u64
+}
+
+test "cursor_dedup_and_3queue_fanout_semantics" {
+    let hub: FanoutHub = FanoutHub.new()
+    let v1: u64 = hub.add_viewer()
+    let v2: u64 = hub.add_viewer()
+    assert hub.viewer_count() == 2u64
+
+    // Cursor dedup: identical 0x09 packet broadcasts once, changed hash broadcasts again.
+    let cur1: Vec<u8> = [0x09u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 1u8, 2u8, 3u8, 4u8]
+    assert hub.broadcast_cursor(cur1.view_of()) == 2u64
+    assert hub.broadcast_cursor(cur1.view_of()) == 0u64
+    assert hub.cursor_hash() == 0x44332211u32
+    let cur2: Vec<u8> = cur1.clone()
+    cur2[9u64] = 0x55u8
+    assert hub.broadcast_cursor(cur2.view_of()) == 2u64
+
+    // Priority drain: ctrl > audio > video.
+    let vq: ViewerQueue = ViewerQueue.new(99u64)
+    assert vq.send_frame([1u8, 2u8], 1u32, false) is .DroppedGated
+    assert vq.send_frame([1u8, 2u8], 1u32, true) is .Queued
+    assert vq.send_audio_frame([9u8])
+    assert vq.send_text("{\"t\":\"pong\"}")
+    assert vq.pop_next() is .Some(.Text { .. })
+    let .Some(.Binary { data: audio_first }) = vq.pop_next() else {
+        assert false
+        return
+    }
+    assert audio_first[0u64] == 9u8
+    let .Some(.Binary { data: video_next }) = vq.pop_next() else {
+        assert false
+        return
+    }
+    assert video_next[0u64] == 1u8
+    assert vq.pop_next().is_none()
+
+    // Audio queue cap=8 drops oldest.
+    for i in 0u64..12u64 {
+        assert vq.send_audio_frame([i.to_u8()])
+    }
+    assert vq.audio_len() == AUDIO_QUEUE_CAP
+    assert vq.audio_dropped() == 4u64
+    let .Some(.Binary { data: first_audio }) = vq.pop_next() else {
+        assert false
+        return
+    }
+    assert first_audio[0u64] == 4u8
+
+    // Video queue cap=64 drains + sets need_key + requests keyframe on overflow.
+    assert vq.send_frame([0u8], 2u32, true) is .Queued
+    for i in 1u64..64u64 {
+        assert vq.send_frame([i.to_u8()], 2u32, false) is .Queued
+    }
+    assert vq.video_len() == VIDEO_QUEUE_CAP
+    assert vq.send_frame([99u8], 2u32, false) is .DroppedNeedKey
+    assert vq.video_len() == 0u64
+    assert vq.needs_keyframe()
+    assert vq.take_resync_request()
+    assert vq.send_frame([1u8], 2u32, false) is .DroppedGated
+    assert vq.send_frame([2u8], 2u32, true) is .Queued
+    assert !vq.needs_keyframe()
+
+    // Slow viewer overflow in FanoutHub does not stall fast viewer.
+    let _ = hub.broadcast_frame([0xAAu8], 1u32, true)
+    // Drain v2 while v1 fills up.
+    while hub.pop_viewer_msg(v2).is_some() {}
+    for _ in 0u64..64u64 {
+        let _ = hub.broadcast_frame([0xBBu8], 1u32, false)
+        while hub.pop_viewer_msg(v2).is_some() {}
+    }
+    assert hub.consume_keyframe_request()
+    assert v1 != v2
+    hub.remove_viewer(v1)
+    assert hub.viewer_count() == 1u64
+}
+
+test "flow_controller_stalled_reset_on_trimmed_inflight_and_newest_rtt" {
+    let fc: FlowController = FlowController.new()
+    // Seed initial ACK at t=10ms.
+    fc.on_frame_sent(1u64, 1u32, 1u32, 1000u64, 0u64)
+    fc.on_frame_ack(1u64, 1u32, 1u32, 10_000u64)
+
+    // Cumulative ACK for fid=5 when inflight has fid=2 (t=100ms) and fid=4 (t=180ms):
+    // must measure RTT against newest matched fid=4 (20ms), not oldest fid=2 (100ms).
+    fc.on_frame_sent(1u64, 1u32, 2u32, 1000u64, 100_000u64)
+    fc.on_frame_sent(1u64, 1u32, 4u32, 1000u64, 180_000u64)
+    fc.on_frame_ack(1u64, 1u32, 5u32, 200_000u64)
+    // min_rtt was 10ms, new rtt sample is 20ms -> queue_ms is 10ms (would be 90ms if oldest fid=2 picked).
+    assert fc.stats().max_queue_ms < 25.0f64
+
+    // Send 110 frames at 60fps from t=500ms..2330ms with NO ACKs since t=200ms.
+    // inflight trims to 96 frames so inflight[0].sent_at_us is only ~1.6s old (< 2.0s),
+    // yet age_us(now, last_ack_at_us) = 2.13s > FLOW_STALLED_RESET_US -> must reset!
+    for i in 0u32..110u32 {
+        fc.on_frame_sent(1u64, 1u32, 10u32 + i, 1000u64, 500_000u64 + i.to_u64() * 16_667u64)
+    }
+    let now_us: u64 = 500_000u64 + 110u64 * 16_667u64
+    assert fc.flow_ok(now_us, 16.667f64)
+    assert fc.stats().stalled_resets == 1u64
+    assert fc.stats().max_inflight == 0u64
+}
+
+test "fanout_hub_add_pause_resume_skip_and_overflow_drop_count" {
+    let hub: FanoutHub = FanoutHub.new()
+    let v1: u64 = hub.add_viewer()
+    // add_viewer must request a keyframe.
+    assert hub.consume_keyframe_request()
+    assert !hub.consume_keyframe_request()
+
+    let v2: u64 = hub.add_viewer()
+    assert hub.consume_keyframe_request()
+
+    // Deliver keyframe + P-frame to both viewers.
+    let _ = hub.broadcast_frame([0x06u8, 1u8], 1u32, true)
+    let _ = hub.broadcast_frame([0x06u8, 2u8], 1u32, false)
+
+    // Pause v1: clears its video queue, sets need_key=true, and skips audio/cursor.
+    hub.set_viewer_paused(v1, true)
+    assert hub.pop_viewer_msg(v1).is_none()
+    assert hub.broadcast_audio([0x04u8, 1u8]) == 1u64
+    let cur: Vec<u8> = [0x09u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 2u8, 3u8, 4u8, 1u8, 2u8, 3u8, 4u8]
+    assert hub.broadcast_cursor(cur.view_of()) == 1u64
+    assert hub.pop_viewer_msg(v1).is_none()
+
+    // Resume v1: requests keyframe and still gates P-frames until keyframe arrives.
+    hub.set_viewer_paused(v1, false)
+    assert hub.consume_keyframe_request()
+    let res: BroadcastResult = hub.broadcast_frame([0x06u8, 3u8], 1u32, false)
+    assert res.dropped_gated == 1u64
+    assert res.queued == 1u64
+    assert v2 != v1
+
+    // Video overflow counts all drained frames + the incoming frame (64 + 1 = 65).
+    let vq: ViewerQueue = ViewerQueue.new(77u64)
+    assert vq.send_frame([0u8], 1u32, true) is .Queued
+    for i in 1u64..64u64 {
+        assert vq.send_frame([i.to_u8()], 1u32, false) is .Queued
+    }
+    assert vq.send_frame([99u8], 1u32, false) is .DroppedNeedKey
+    assert vq.video_dropped() == 65u64
+}
+
+test "pacer_overflow_nan_guard_and_adaptive_scale_window_cap" {
+    let p: PacketPacer = PacketPacer.new(default_pacer_config())
+    let nan64: f64 = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    p.on_loss_feedback(0.0f64, nan64, 9_223_372_036_854_775_807i64)
+    p.on_loss_feedback(nan64, 100.0f64, 9_223_372_036_854_775_807i64)
+    assert p.stats().target_bitrate_bps <= PACER_DEFAULT_MAX_BITRATE_BPS
+    assert !std.f64.is_nan(p.stats().loss_rate)
+
+    // trigger_frames = 10 (> default window 6) must allow recovery window to fill to 10.
+    let ac: AdaptiveScaleController = AdaptiveScaleController.new(AdaptiveScaleConfig {
+        enabled: true
+        native_width: 3024i32
+        native_height: 1964i32
+        scaled_width: 0i32
+        scaled_height: 0i32
+        high_encode_ms: 7.4f64
+        settle_duration_us: 100_000u64
+        trigger_frames: 10u64
+    })
+    let stepped: bool = false
+    for i in 0u64..10u64 {
+        let d: ScaleDecision = ac.observe_encode(i * 16_000u64, 9.0f64, 80.0f32, true)
+        if d.changed && d.scaled_down { stepped = true }
+    }
+    assert stepped
+
+    // NaN encode_ms must be ignored without poisoning rolling_enc_ms.
+    let _ = ac.observe_encode(200_000u64, nan64, 50.0f32, true)
+    assert !std.f64.is_nan(ac.stats().rolling_enc_ms)
+
+    // 10 low-load frames spanning settle_duration_us must recover back to native (impossible if window capped at 6).
+    let recovered: bool = false
+    for i in 0u64..16u64 {
+        let d: ScaleDecision = ac.observe_encode(300_000u64 + i * 25_000u64, 2.0f64, 50.0f32, false)
+        if d.changed && !d.scaled_down { recovered = true }
+    }
+    assert recovered
+}

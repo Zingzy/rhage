@@ -1,0 +1,389 @@
+namespace rhage_flow
+
+pub const CTRL_QUEUE_CAP: u64 = 64u64
+pub const AUDIO_QUEUE_CAP: u64 = 8u64
+pub const VIDEO_QUEUE_CAP: u64 = 64u64
+
+pub const CURSOR_WIRE_MAGIC: u8 = 0x09u8
+pub const CURSOR_WIRE_HEADER_LEN: u64 = 13u64
+
+/// Outbound viewer message payload.
+pub enum OutMsg {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+}
+
+@derive(Copy, Eq)
+pub enum SendFrameResult {
+    Queued
+    DroppedNeedKey
+    DroppedGated
+    DroppedClosed
+}
+
+@derive(Copy, Eq)
+pub struct BroadcastResult {
+    pub queued: u64
+    pub dropped_overflow: u64
+    pub dropped_gated: u64
+    pub need_keyframe: bool
+}
+
+/// Fixed-capacity O(1) FIFO ring buffer.
+priv struct MsgRing {
+    slots: Vec<Option<OutMsg>>
+    cap: u64
+    head: u64
+    len: u64
+}
+
+priv fn make_ring(cap: u64) -> MsgRing {
+    let slots: Vec<Option<OutMsg>> = Vec.with_capacity<Option<OutMsg>>(cap)
+    for _ in 0u64..cap {
+        slots.push(.None)
+    }
+    MsgRing { slots: slots, cap: cap, head: 0u64, len: 0u64 }
+}
+
+priv fn ring_push(mut r: MsgRing, move msg: OutMsg) -> bool {
+    if r.len >= r.cap { return false }
+    let tail: u64 = (r.head + r.len) % r.cap
+    let _ = std.mem.replace(mut r.slots[tail], .Some(move msg))
+    r.len += 1u64
+    true
+}
+
+priv fn ring_pop(mut r: MsgRing) -> Option<OutMsg> {
+    if r.len == 0u64 { return .None }
+    let item: Option<OutMsg> = std.mem.replace(mut r.slots[r.head], .None)
+    r.head = (r.head + 1u64) % r.cap
+    r.len -= 1u64
+    item
+}
+
+priv fn ring_push_drop_oldest(mut r: MsgRing, move msg: OutMsg) -> bool {
+    let dropped: bool = false
+    if r.len >= r.cap {
+        let _ = ring_pop(mut r)
+        dropped = true
+    }
+    let _ = ring_push(mut r, move msg)
+    dropped
+}
+
+priv fn ring_clear(mut r: MsgRing) {
+    while r.len > 0u64 {
+        let _ = ring_pop(mut r)
+    }
+    r.head = 0u64
+}
+
+priv fn read_u32_le(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1u64].to_u32() << 8u32)
+        | (src[at + 2u64].to_u32() << 16u32)
+        | (src[at + 3u64].to_u32() << 24u32)
+}
+
+/// Deduplicates 0x09 binary cursor shape packets by their FNV-1a hash (header bytes [9..13]).
+pub struct CursorCache {
+    has_cursor: bool
+    last_hash: u32
+    last_packet: Vec<u8>
+}
+
+pub fn CursorCache.new() -> CursorCache {
+    CursorCache { has_cursor: false, last_hash: 0u32, last_packet: Vec.new<u8>() }
+}
+
+/// Updates cached cursor packet; returns true only when the cursor shape actually changed.
+pub fn CursorCache.update(mut c: CursorCache, pkt: [u8]) -> bool {
+    if pkt.len() < CURSOR_WIRE_HEADER_LEN || pkt[0u64] != CURSOR_WIRE_MAGIC {
+        return false
+    }
+    let h: u32 = read_u32_le(pkt, 9u64)
+    if c.has_cursor && h == c.last_hash && c.last_packet.len() == pkt.len() {
+        let same: bool = for i in 0u64..pkt.len() {
+            if c.last_packet[i] != pkt[i] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same { return false }
+    }
+    c.has_cursor = true
+    c.last_hash = h
+    c.last_packet = pkt.to_vec()
+    true
+}
+
+pub fn CursorCache.hash(c: CursorCache) -> u32 {
+    c.last_hash
+}
+
+pub fn CursorCache.last_packet(c: CursorCache) -> Option<Vec<u8>> {
+    if !c.has_cursor { return .None }
+    .Some(c.last_packet.clone())
+}
+
+/// Per-viewer 3-queue outbound state machine matching ws.go:
+/// ctrl=64 (priority), audio=8 (drop-oldest), video=64 (drain + need_key on overflow).
+pub struct ViewerQueue {
+    pub id: u64
+    ctrl: MsgRing
+    audio: MsgRing
+    video: MsgRing
+    need_key: bool
+    cur_epoch: u32
+    closed: bool
+    supports_444: bool
+    paused: bool
+    needs_resync: bool
+    audio_dropped: u64
+    video_dropped: u64
+    ctrl_dropped: u64
+}
+
+pub fn ViewerQueue.new(id: u64) -> ViewerQueue {
+    ViewerQueue {
+        id: id
+        ctrl: make_ring(CTRL_QUEUE_CAP)
+        audio: make_ring(AUDIO_QUEUE_CAP)
+        video: make_ring(VIDEO_QUEUE_CAP)
+        need_key: true
+        cur_epoch: 0u32
+        closed: false
+        supports_444: true
+        paused: false
+        needs_resync: false
+        audio_dropped: 0u64
+        video_dropped: 0u64
+        ctrl_dropped: 0u64
+    }
+}
+
+pub fn ViewerQueue.can_accept_frame(v: ViewerQueue, epoch: u32, is_key: bool) -> bool {
+    if v.closed { return false }
+    if is_key { return true }
+    !v.need_key && epoch == v.cur_epoch
+}
+
+pub fn ViewerQueue.needs_keyframe(v: ViewerQueue) -> bool {
+    v.need_key
+}
+
+pub fn ViewerQueue.take_resync_request(mut v: ViewerQueue) -> bool {
+    let flag: bool = v.needs_resync
+    v.needs_resync = false
+    flag
+}
+
+/// Queues a video frame. Keyframes drain stale queued frames and clear need_key.
+/// On queue overflow, drains all video frames, sets need_key=true, and flags resync.
+pub fn ViewerQueue.send_frame(mut v: ViewerQueue, move data: Vec<u8>, epoch: u32, is_key: bool) -> SendFrameResult {
+    if v.closed { return .DroppedClosed }
+    if is_key {
+        ring_clear(mut v.video)
+        v.cur_epoch = epoch
+        v.need_key = false
+    } else if v.need_key || epoch != v.cur_epoch {
+        return .DroppedGated
+    }
+    if ring_push(mut v.video, .Binary { data: move data }) {
+        return .Queued
+    }
+    let drained: u64 = v.video.len
+    ring_clear(mut v.video)
+    v.need_key = true
+    v.needs_resync = true
+    v.video_dropped += drained + 1u64
+    .DroppedNeedKey
+}
+
+/// Queues a text control message on the high-priority ctrl ring (cap 64).
+pub fn ViewerQueue.send_text(mut v: ViewerQueue, text: str) -> bool {
+    if v.closed { return false }
+    if ring_push(mut v.ctrl, .Text { text: text.clone() }) {
+        return true
+    }
+    v.ctrl_dropped += 1u64
+    false
+}
+
+/// Queues a 0x09 binary cursor update on the high-priority ctrl ring (cap 64).
+pub fn ViewerQueue.send_cursor(mut v: ViewerQueue, move data: Vec<u8>) -> bool {
+    if v.closed || data.len() == 0u64 { return false }
+    if ring_push(mut v.ctrl, .Binary { data: move data }) {
+        return true
+    }
+    v.ctrl_dropped += 1u64
+    false
+}
+
+/// Queues a 0x04 binary audio frame on the drop-oldest audio ring (cap 8).
+pub fn ViewerQueue.send_audio_frame(mut v: ViewerQueue, move data: Vec<u8>) -> bool {
+    if v.closed || data.len() == 0u64 { return false }
+    if ring_push_drop_oldest(mut v.audio, .Binary { data: move data }) {
+        v.audio_dropped += 1u64
+    }
+    true
+}
+
+/// Pops the next outbound message with strict priority: ctrl > audio > video.
+pub fn ViewerQueue.pop_next(mut v: ViewerQueue) -> Option<OutMsg> {
+    if v.ctrl.len > 0u64 { return ring_pop(mut v.ctrl) }
+    if v.audio.len > 0u64 { return ring_pop(mut v.audio) }
+    if v.video.len > 0u64 { return ring_pop(mut v.video) }
+    .None
+}
+
+pub fn ViewerQueue.close(mut v: ViewerQueue) {
+    v.closed = true
+    ring_clear(mut v.ctrl)
+    ring_clear(mut v.audio)
+    ring_clear(mut v.video)
+}
+
+pub fn ViewerQueue.ctrl_len(v: ViewerQueue) -> u64 { v.ctrl.len }
+pub fn ViewerQueue.audio_len(v: ViewerQueue) -> u64 { v.audio.len }
+pub fn ViewerQueue.video_len(v: ViewerQueue) -> u64 { v.video.len }
+pub fn ViewerQueue.audio_dropped(v: ViewerQueue) -> u64 { v.audio_dropped }
+pub fn ViewerQueue.video_dropped(v: ViewerQueue) -> u64 { v.video_dropped }
+
+/// Multi-viewer fanout hub coordinating 3-queue viewers and cursor deduplication.
+pub struct FanoutHub {
+    next_id: u64
+    viewers: Vec<ViewerQueue>
+    cursor_cache: CursorCache
+    pending_keyframe: bool
+}
+
+pub fn FanoutHub.new() -> FanoutHub {
+    FanoutHub {
+        next_id: 1u64
+        viewers: Vec.new<ViewerQueue>()
+        cursor_cache: CursorCache.new()
+        pending_keyframe: false
+    }
+}
+
+priv fn find_viewer_idx(h: FanoutHub, id: u64) -> Option<u64> {
+    for i in 0u64..h.viewers.len() {
+        if h.viewers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn FanoutHub.add_viewer(mut h: FanoutHub) -> u64 {
+    let id: u64 = h.next_id
+    h.next_id += 1u64
+    let v: ViewerQueue = ViewerQueue.new(id)
+    if h.cursor_cache.has_cursor {
+        let _ = v.send_cursor(h.cursor_cache.last_packet.clone())
+    }
+    h.viewers.push(move v)
+    h.pending_keyframe = true
+    id
+}
+
+pub fn FanoutHub.remove_viewer(mut h: FanoutHub, id: u64) {
+    if find_viewer_idx(h, id) is .Some(i) {
+        if (try h.viewers.swap_remove(i)).is_ok() {
+            return
+        }
+    }
+}
+
+pub fn FanoutHub.viewer_count(h: FanoutHub) -> u64 { h.viewers.len() }
+pub fn FanoutHub.cursor_hash(h: FanoutHub) -> u32 { h.cursor_cache.hash() }
+
+pub fn FanoutHub.set_viewer_caps_444(mut h: FanoutHub, id: u64, supports_444: bool) {
+    if find_viewer_idx(h, id) is .Some(i) {
+        h.viewers[i].supports_444 = supports_444
+    }
+}
+
+pub fn FanoutHub.set_viewer_paused(mut h: FanoutHub, id: u64, paused: bool) {
+    if find_viewer_idx(h, id) is .Some(i) {
+        h.viewers[i].paused = paused
+        if paused {
+            ring_clear(mut h.viewers[i].video)
+            h.viewers[i].need_key = true
+        } else {
+            h.pending_keyframe = true
+        }
+    }
+}
+
+pub fn FanoutHub.consume_keyframe_request(mut h: FanoutHub) -> bool {
+    let flag: bool = h.pending_keyframe
+    h.pending_keyframe = false
+    flag
+}
+
+/// Broadcasts a video frame to all non-paused viewers, aggregating overflow resync signals.
+pub fn FanoutHub.broadcast_frame(mut h: FanoutHub, pkt: [u8], epoch: u32, is_key: bool) -> BroadcastResult {
+    let queued: u64 = 0u64
+    let dropped_overflow: u64 = 0u64
+    let dropped_gated: u64 = 0u64
+    let need_kf: bool = false
+    for i in 0u64..h.viewers.len() {
+        if h.viewers[i].paused { continue }
+        match h.viewers[i].send_frame(pkt.to_vec(), epoch, is_key) {
+            .Queued => queued += 1u64
+            .DroppedNeedKey => {
+                dropped_overflow += 1u64
+                need_kf = true
+                h.pending_keyframe = true
+                let _ = h.viewers[i].take_resync_request()
+            }
+            .DroppedGated => dropped_gated += 1u64
+            .DroppedClosed => {}
+        }
+    }
+    BroadcastResult {
+        queued: queued
+        dropped_overflow: dropped_overflow
+        dropped_gated: dropped_gated
+        need_keyframe: need_kf
+    }
+}
+
+/// Deduplicates a 0x09 cursor packet and broadcasts it only when changed.
+pub fn FanoutHub.broadcast_cursor(mut h: FanoutHub, pkt: [u8]) -> u64 {
+    if !h.cursor_cache.update(pkt) { return 0u64 }
+    let sent: u64 = 0u64
+    for i in 0u64..h.viewers.len() {
+        if h.viewers[i].paused { continue }
+        if h.viewers[i].send_cursor(pkt.to_vec()) { sent += 1u64 }
+    }
+    sent
+}
+
+/// Broadcasts a 0x04 audio frame to all non-paused viewers via their drop-oldest audio rings.
+pub fn FanoutHub.broadcast_audio(mut h: FanoutHub, pkt: [u8]) -> u64 {
+    let sent: u64 = 0u64
+    for i in 0u64..h.viewers.len() {
+        if h.viewers[i].paused { continue }
+        if h.viewers[i].send_audio_frame(pkt.to_vec()) { sent += 1u64 }
+    }
+    sent
+}
+
+/// Broadcasts a JSON control text message to all viewers via their priority ctrl rings.
+pub fn FanoutHub.broadcast_text(mut h: FanoutHub, text: str) -> u64 {
+    let sent: u64 = 0u64
+    for i in 0u64..h.viewers.len() {
+        if h.viewers[i].send_text(text) { sent += 1u64 }
+    }
+    sent
+}
+
+/// Pops the next prioritized message for viewer id.
+pub fn FanoutHub.pop_viewer_msg(mut h: FanoutHub, id: u64) -> Option<OutMsg> {
+    if find_viewer_idx(h, id) is .Some(i) {
+        return h.viewers[i].pop_next()
+    }
+    .None
+}

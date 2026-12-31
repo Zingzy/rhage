@@ -1,0 +1,315 @@
+namespace rhage_flow
+
+pub const PACER_DEFAULT_FPS: u64 = 60u64
+pub const PACER_DEFAULT_TARGET_SPREAD_US: u64 = 4500u64
+pub const PACER_DEFAULT_MIN_SPREAD_US: u64 = 1000u64
+pub const PACER_DEFAULT_MAX_SPREAD_US: u64 = 12000u64
+pub const PACER_DEFAULT_FRAME_FRACTION: f64 = 0.45f64
+pub const PACER_DEFAULT_IMMEDIATE_THRESHOLD: u64 = 2u64
+pub const PACER_DEFAULT_INITIAL_BITRATE_BPS: i64 = 25_000_000i64
+pub const PACER_DEFAULT_MIN_BITRATE_BPS: i64 = 2_000_000i64
+pub const PACER_DEFAULT_MAX_BITRATE_BPS: i64 = 80_000_000i64
+pub const PACER_MIN_PER_PACKET_GAP_US: u64 = 250u64
+
+pub struct PacerConfig {
+    pub fps: u64
+    pub target_spread_us: u64
+    pub min_spread_us: u64
+    pub max_spread_us: u64
+    pub frame_interval_fraction: f64
+    pub immediate_burst_threshold: u64
+    pub initial_bitrate_bps: i64
+    pub min_bitrate_bps: i64
+    pub max_bitrate_bps: i64
+}
+
+pub struct PacerStats {
+    pub paced_packets: u64
+    pub immediate_packets: u64
+    pub spread_bursts: u64
+    pub avg_spread_us: f64
+    pub burst_drops_avoided: u64
+    pub preempted_bursts: u64
+    pub target_bitrate_bps: i64
+    pub target_spread_us: u64
+    pub loss_rate: f64
+}
+
+pub struct PacerPlan {
+    pub generation: u64
+    pub spread_us: u64
+    pub offsets_us: Vec<u64>
+    pub immediate: bool
+}
+
+/// Sans-I/O BBR-style microsecond packet pacer with preemption generation tracking.
+pub struct PacketPacer {
+    fps: u64
+    frame_interval_us: u64
+    frame_fraction: f64
+    base_target_spread_us: u64
+    cur_target_spread_us: u64
+    min_spread_us: u64
+    max_spread_us: u64
+    immediate_threshold: u64
+    target_bitrate_bps: i64
+    min_bitrate_bps: i64
+    max_bitrate_bps: i64
+    loss_rate: f64
+    gen: u64
+    paced_packets: u64
+    immediate_packets: u64
+    spread_bursts: u64
+    total_spread_us: u64
+    burst_drops_avoided: u64
+    preempted_bursts: u64
+}
+
+pub fn default_pacer_config() -> PacerConfig {
+    PacerConfig {
+        fps: PACER_DEFAULT_FPS
+        target_spread_us: PACER_DEFAULT_TARGET_SPREAD_US
+        min_spread_us: PACER_DEFAULT_MIN_SPREAD_US
+        max_spread_us: PACER_DEFAULT_MAX_SPREAD_US
+        frame_interval_fraction: PACER_DEFAULT_FRAME_FRACTION
+        immediate_burst_threshold: PACER_DEFAULT_IMMEDIATE_THRESHOLD
+        initial_bitrate_bps: PACER_DEFAULT_INITIAL_BITRATE_BPS
+        min_bitrate_bps: PACER_DEFAULT_MIN_BITRATE_BPS
+        max_bitrate_bps: PACER_DEFAULT_MAX_BITRATE_BPS
+    }
+}
+
+pub fn PacketPacer.new(cfg: PacerConfig) -> PacketPacer {
+    let fps: u64 = if cfg.fps == 0u64 { PACER_DEFAULT_FPS } else { cfg.fps }
+    let target: u64 = if cfg.target_spread_us == 0u64 { PACER_DEFAULT_TARGET_SPREAD_US } else { cfg.target_spread_us }
+    let min_sp: u64 = if cfg.min_spread_us == 0u64 { PACER_DEFAULT_MIN_SPREAD_US } else { cfg.min_spread_us }
+    let max_sp_raw: u64 = if cfg.max_spread_us == 0u64 { PACER_DEFAULT_MAX_SPREAD_US } else { cfg.max_spread_us }
+    let max_sp: u64 = if max_sp_raw < target { target } else { max_sp_raw }
+    let frac: f64 = if std.f64.is_nan(cfg.frame_interval_fraction) || std.f64.is_infinite(cfg.frame_interval_fraction)
+        || cfg.frame_interval_fraction <= 0.0f64 || cfg.frame_interval_fraction > 0.9f64
+    {
+        PACER_DEFAULT_FRAME_FRACTION
+    } else {
+        cfg.frame_interval_fraction
+    }
+    let imm: u64 = if cfg.immediate_burst_threshold == 0u64 {
+        PACER_DEFAULT_IMMEDIATE_THRESHOLD
+    } else {
+        cfg.immediate_burst_threshold
+    }
+    let min_bps: i64 = if cfg.min_bitrate_bps <= 0i64 { PACER_DEFAULT_MIN_BITRATE_BPS } else { cfg.min_bitrate_bps }
+    let max_bps_raw: i64 = if cfg.max_bitrate_bps <= 0i64 { PACER_DEFAULT_MAX_BITRATE_BPS } else { cfg.max_bitrate_bps }
+    let max_bps: i64 = if max_bps_raw < min_bps { min_bps } else { max_bps_raw }
+    let init_bps_raw: i64 = if cfg.initial_bitrate_bps <= 0i64 { PACER_DEFAULT_INITIAL_BITRATE_BPS } else { cfg.initial_bitrate_bps }
+    let init_bps: i64 = if init_bps_raw < min_bps {
+        min_bps
+    } else if init_bps_raw > max_bps {
+        max_bps
+    } else {
+        init_bps_raw
+    }
+    PacketPacer {
+        fps: fps
+        frame_interval_us: 1_000_000u64 / fps
+        frame_fraction: frac
+        base_target_spread_us: target
+        cur_target_spread_us: target
+        min_spread_us: min_sp
+        max_spread_us: max_sp
+        immediate_threshold: imm
+        target_bitrate_bps: init_bps
+        min_bitrate_bps: min_bps
+        max_bitrate_bps: max_bps
+        loss_rate: 0.0f64
+        gen: 0u64
+        paced_packets: 0u64
+        immediate_packets: 0u64
+        spread_bursts: 0u64
+        total_spread_us: 0u64
+        burst_drops_avoided: 0u64
+        preempted_bursts: 0u64
+    }
+}
+
+priv fn max_frame_spread_us(p: PacketPacer) -> u64 {
+    (p.frame_interval_us.to_f64() * p.frame_fraction).to_u64()
+}
+
+priv fn effective_cap_us(p: PacketPacer) -> u64 {
+    let fs: u64 = max_frame_spread_us(p)
+    if p.cur_target_spread_us < fs { p.cur_target_spread_us } else { fs }
+}
+
+/// Returns current preemption generation.
+pub fn PacketPacer.generation(p: PacketPacer) -> u64 {
+    p.gen
+}
+
+/// Advances preemption generation to cancel any in-flight paced burst.
+pub fn PacketPacer.preempt(mut p: PacketPacer) -> u64 {
+    p.gen += 1u64
+    p.gen
+}
+
+/// Updates capture FPS used to bound pacing spread.
+pub fn PacketPacer.set_fps(mut p: PacketPacer, fps: u64) {
+    if fps == 0u64 { return }
+    p.fps = fps
+    p.frame_interval_us = 1_000_000u64 / fps
+}
+
+/// Applies BBR-style congestion backoff on loss and gradual ramp-up when clean.
+pub fn PacketPacer.on_loss_feedback(
+    mut p: PacketPacer,
+    loss_rate_in: f64,
+    rtt_ms: f64,
+    recv_bitrate_bps: i64,
+) {
+    let lr: f64 = if std.f64.is_nan(loss_rate_in) || loss_rate_in < 0.0f64 {
+        0.0f64
+    } else if std.f64.is_infinite(loss_rate_in) || loss_rate_in > 1.0f64 {
+        1.0f64
+    } else {
+        loss_rate_in
+    }
+    let rtt: f64 = if std.f64.is_nan(rtt_ms) || std.f64.is_infinite(rtt_ms) || rtt_ms < 0.0f64 {
+        0.0f64
+    } else {
+        rtt_ms
+    }
+    let recv_bps: i64 = if recv_bitrate_bps > p.max_bitrate_bps {
+        p.max_bitrate_bps
+    } else {
+        recv_bitrate_bps
+    }
+    if lr > p.loss_rate {
+        p.loss_rate = 0.3f64 * p.loss_rate + 0.7f64 * lr
+    } else {
+        p.loss_rate = 0.8f64 * p.loss_rate + 0.2f64 * lr
+    }
+
+    let max_fs: u64 = max_frame_spread_us(p)
+    let upper_raw: u64 = if p.max_spread_us < max_fs { p.max_spread_us } else { max_fs }
+    let upper: u64 = if upper_raw < p.base_target_spread_us { max_fs } else { upper_raw }
+
+    if lr > 0.02f64 {
+        let backoff: f64 = std.f64.max(0.55f64, 1.0f64 - lr * 1.5f64)
+        let next_bps: i64 = (p.target_bitrate_bps.to_f64() * backoff).to_i64()
+        if recv_bps > 0i64 && recv_bps < next_bps {
+            next_bps = next_bps / 2i64 + recv_bps / 2i64
+        }
+        if next_bps < p.min_bitrate_bps { next_bps = p.min_bitrate_bps }
+        p.target_bitrate_bps = next_bps
+
+        if upper > p.base_target_spread_us {
+            let extra: u64 = upper - p.base_target_spread_us
+            let severity: f64 = std.f64.min(1.0f64, lr * 4.0f64)
+            let widened: u64 = p.base_target_spread_us + (extra.to_f64() * severity).to_u64()
+            if widened > p.cur_target_spread_us {
+                p.cur_target_spread_us = widened
+            }
+        }
+    } else if lr <= 0.01f64 {
+        let next_bps: i64 = (p.target_bitrate_bps.to_f64() * 1.10f64).to_i64() + 250_000i64
+        if recv_bps > 0i64 {
+            let cap_bps: i64 = if recv_bps > p.max_bitrate_bps / 2i64 {
+                p.max_bitrate_bps
+            } else {
+                recv_bps * 2i64
+            }
+            if next_bps > cap_bps {
+                next_bps = if p.target_bitrate_bps > cap_bps { p.target_bitrate_bps } else { cap_bps }
+            }
+        }
+        if next_bps > p.max_bitrate_bps { next_bps = p.max_bitrate_bps }
+        p.target_bitrate_bps = next_bps
+
+        if p.cur_target_spread_us > p.base_target_spread_us {
+            p.cur_target_spread_us = p.base_target_spread_us + (p.cur_target_spread_us - p.base_target_spread_us) / 2u64
+        }
+    }
+
+    if rtt > 80.0f64 && upper > p.cur_target_spread_us {
+        let bump: u64 = std.f64.min(1500.0f64, (rtt - 80.0f64) * 10.0f64).to_u64()
+        let widened: u64 = p.cur_target_spread_us + bump
+        p.cur_target_spread_us = if widened < upper { widened } else { upper }
+    }
+}
+
+/// Computes total pacing spread (us) for a burst of packet_count packets totaling total_bytes.
+pub fn PacketPacer.compute_spread_us(p: PacketPacer, packet_count: u64, total_bytes: u64) -> u64 {
+    let cap: u64 = effective_cap_us(p)
+    if packet_count <= p.immediate_threshold || cap == 0u64 {
+        return 0u64
+    }
+    let wire_spread: u64 = if total_bytes > 0u64 && p.target_bitrate_bps > 0i64 {
+        let sec: f64 = (total_bytes.to_f64() * 8.0f64) / p.target_bitrate_bps.to_f64()
+        (sec * 1_000_000.0f64).to_u64()
+    } else {
+        0u64
+    }
+    let min_gap_spread: u64 = PACER_MIN_PER_PACKET_GAP_US * (packet_count - 1u64)
+    let spread: u64 = if wire_spread < min_gap_spread { min_gap_spread } else { wire_spread }
+    if packet_count >= 6u64 && spread < p.min_spread_us {
+        spread = p.min_spread_us
+    }
+    if spread > cap { cap } else { spread }
+}
+
+/// Builds a microsecond send schedule for a burst of packet_count packets totaling total_bytes.
+/// Records telemetry counters; returns None if expected_gen is stale (preempted).
+pub fn PacketPacer.plan_burst(
+    mut p: PacketPacer,
+    expected_gen: u64,
+    packet_count: u64,
+    total_bytes: u64,
+) -> Option<PacerPlan> {
+    if p.gen != expected_gen {
+        p.preempted_bursts += 1u64
+        return .None
+    }
+    if packet_count == 0u64 {
+        return .Some(PacerPlan { generation: p.gen, spread_us: 0u64, offsets_us: Vec.new<u64>(), immediate: true })
+    }
+    let spread: u64 = p.compute_spread_us(packet_count, total_bytes)
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(packet_count)
+    if spread == 0u64 {
+        for _ in 0u64..packet_count {
+            offsets.push(0u64)
+        }
+        p.paced_packets += packet_count
+        p.immediate_packets += packet_count
+        return .Some(PacerPlan { generation: p.gen, spread_us: 0u64, offsets_us: offsets, immediate: true })
+    }
+    let intervals: u64 = if packet_count > 1u64 { packet_count - 1u64 } else { 1u64 }
+    for i in 0u64..packet_count {
+        offsets.push((spread * i) / intervals)
+    }
+    p.paced_packets += packet_count
+    p.spread_bursts += 1u64
+    p.total_spread_us += spread
+    if packet_count > p.immediate_threshold {
+        p.burst_drops_avoided += packet_count - p.immediate_threshold
+    }
+    .Some(PacerPlan { generation: p.gen, spread_us: spread, offsets_us: offsets, immediate: false })
+}
+
+/// Returns pacer telemetry snapshot.
+pub fn PacketPacer.stats(p: PacketPacer) -> PacerStats {
+    let avg: f64 = if p.spread_bursts > 0u64 {
+        p.total_spread_us.to_f64() / p.spread_bursts.to_f64()
+    } else {
+        0.0f64
+    }
+    PacerStats {
+        paced_packets: p.paced_packets
+        immediate_packets: p.immediate_packets
+        spread_bursts: p.spread_bursts
+        avg_spread_us: avg
+        burst_drops_avoided: p.burst_drops_avoided
+        preempted_bursts: p.preempted_bursts
+        target_bitrate_bps: p.target_bitrate_bps
+        target_spread_us: effective_cap_us(p)
+        loss_rate: p.loss_rate
+    }
+}

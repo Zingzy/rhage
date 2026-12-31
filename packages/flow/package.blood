@@ -1,0 +1,7 @@
+/// Pure sans-I/O flow control, packet pacing, adaptive scaling, cursor dedup, and 3-queue viewer fanout.
+Package {
+    name: "rhage_flow"
+    src: "src"
+    caps: []
+    deps: []
+}

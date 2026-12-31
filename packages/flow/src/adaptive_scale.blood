@@ -1,0 +1,275 @@
+namespace rhage_flow
+
+pub const ADAPTIVE_SCALE_DEFAULT_HIGH_MS: f64 = 7.4f64
+pub const ADAPTIVE_SCALE_DEFAULT_HYSTERESIS_MS: f64 = 0.6f64
+pub const ADAPTIVE_SCALE_DEFAULT_SETTLE_US: u64 = 180_000u64
+pub const ADAPTIVE_SCALE_DEFAULT_TRIGGER_FRAMES: u64 = 4u64
+pub const ADAPTIVE_SCALE_DEFAULT_WINDOW: u64 = 6u64
+pub const ADAPTIVE_SCALE_TARGET_MAX_WIDTH: i32 = 2560i32
+pub const ADAPTIVE_SCALE_TARGET_MAX_HEIGHT: i32 = 1664i32
+pub const ADAPTIVE_SCALE_IDLE_DIRTY_PCT: f32 = 15.0f32
+
+@derive(Copy)
+pub struct AdaptiveScaleConfig {
+    pub enabled: bool
+    pub native_width: i32
+    pub native_height: i32
+    pub scaled_width: i32
+    pub scaled_height: i32
+    pub high_encode_ms: f64
+    pub settle_duration_us: u64
+    pub trigger_frames: u64
+}
+
+@derive(Copy, Eq)
+pub struct ScaleDecision {
+    pub changed: bool
+    pub width: i32
+    pub height: i32
+    pub scaled_down: bool
+}
+
+@derive(Copy)
+pub struct AdaptiveScaleStats {
+    pub enabled: bool
+    pub scaled_down: bool
+    pub native_width: i32
+    pub native_height: i32
+    pub active_width: i32
+    pub active_height: i32
+    pub switches: u64
+    pub threshold_ms: f64
+    pub settle_ms: u64
+    pub rolling_enc_ms: f64
+}
+
+priv fn round_even_16(v: i32) -> i32 {
+    if v <= 16i32 { return 16i32 }
+    ((v + 8i32) / 16i32) * 16i32
+}
+
+/// Derives HiDPI step-down dimensions (3024x1964 -> 2560x1664 on 14-inch Retina).
+pub fn compute_adaptive_step_down_dims(native_w: i32, native_h: i32) -> (i32, i32) {
+    if native_w <= ADAPTIVE_SCALE_TARGET_MAX_WIDTH && native_h <= ADAPTIVE_SCALE_TARGET_MAX_HEIGHT {
+        return (native_w, native_h)
+    }
+    let scale_w: f64 = ADAPTIVE_SCALE_TARGET_MAX_WIDTH.to_f64() / native_w.to_f64()
+    let scale_h: f64 = ADAPTIVE_SCALE_TARGET_MAX_HEIGHT.to_f64() / native_h.to_f64()
+    let scale: f64 = std.f64.min(scale_w, scale_h)
+    let w: i32 = round_even_16(std.f64.round(native_w.to_f64() * scale).to_i32())
+    let h: i32 = round_even_16(std.f64.round(native_h.to_f64() * scale).to_i32())
+    let cw: i32 = if w < 640i32 { 640i32 } else if w > native_w { native_w } else { w }
+    let ch: i32 = if h < 360i32 { 360i32 } else if h > native_h { native_h } else { h }
+    (cw, ch)
+}
+
+/// Tracks rolling hardware encode time and steps Retina resolution down under sustained motion,
+/// snapping back to full native Retina after settle_duration_us of idle/low load.
+pub struct AdaptiveScaleController {
+    cfg: AdaptiveScaleConfig
+    can_scale: bool
+    scaled_down: bool
+    pixel_ratio: f64
+    active_w: i32
+    active_h: i32
+    window: Vec<f64>
+    over_streak: u64
+    has_last_switch: bool
+    last_switch_us: u64
+    has_settle_since: bool
+    settle_since_us: u64
+    rolling_enc_ms: f64
+    switches: u64
+}
+
+pub fn AdaptiveScaleController.new(cfg: AdaptiveScaleConfig) -> AdaptiveScaleController {
+    let high_ms: f64 = if std.f64.is_nan(cfg.high_encode_ms) || std.f64.is_infinite(cfg.high_encode_ms) || cfg.high_encode_ms <= 0.0f64 {
+        ADAPTIVE_SCALE_DEFAULT_HIGH_MS
+    } else {
+        cfg.high_encode_ms
+    }
+    let settle_us: u64 = if cfg.settle_duration_us == 0u64 { ADAPTIVE_SCALE_DEFAULT_SETTLE_US } else { cfg.settle_duration_us }
+    let trig: u64 = if cfg.trigger_frames == 0u64 { ADAPTIVE_SCALE_DEFAULT_TRIGGER_FRAMES } else { cfg.trigger_frames }
+    let win_cap: u64 = if trig > ADAPTIVE_SCALE_DEFAULT_WINDOW { trig } else { ADAPTIVE_SCALE_DEFAULT_WINDOW }
+    let (sw, sh) = if cfg.scaled_width <= 0i32 || cfg.scaled_height <= 0i32 {
+        compute_adaptive_step_down_dims(cfg.native_width, cfg.native_height)
+    } else {
+        (cfg.scaled_width, cfg.scaled_height)
+    }
+    let norm_cfg: AdaptiveScaleConfig = AdaptiveScaleConfig {
+        enabled: cfg.enabled
+        native_width: cfg.native_width
+        native_height: cfg.native_height
+        scaled_width: sw
+        scaled_height: sh
+        high_encode_ms: high_ms
+        settle_duration_us: settle_us
+        trigger_frames: trig
+    }
+    let can_scale: bool = cfg.enabled
+        && cfg.native_width > 0i32 && cfg.native_height > 0i32
+        && sw > 0i32 && sh > 0i32
+        && (sw < cfg.native_width || sh < cfg.native_height)
+    let ratio: f64 = if cfg.native_width > 0i32 && cfg.native_height > 0i32 {
+        let r: f64 = (sw.to_f64() * sh.to_f64()) / (cfg.native_width.to_f64() * cfg.native_height.to_f64())
+        if r <= 0.0f64 || r > 1.0f64 { 1.0f64 } else { r }
+    } else {
+        1.0f64
+    }
+    AdaptiveScaleController {
+        cfg: norm_cfg
+        can_scale: can_scale
+        scaled_down: false
+        pixel_ratio: ratio
+        active_w: cfg.native_width
+        active_h: cfg.native_height
+        window: Vec.with_capacity<f64>(win_cap)
+        over_streak: 0u64
+        has_last_switch: false
+        last_switch_us: 0u64
+        has_settle_since: false
+        settle_since_us: 0u64
+        rolling_enc_ms: 0.0f64
+        switches: 0u64
+    }
+}
+
+pub fn AdaptiveScaleController.active_dimensions(a: AdaptiveScaleController) -> (i32, i32, bool) {
+    (a.active_w, a.active_h, a.scaled_down)
+}
+
+priv fn window_cap(a: AdaptiveScaleController) -> u64 {
+    if a.cfg.trigger_frames > ADAPTIVE_SCALE_DEFAULT_WINDOW {
+        a.cfg.trigger_frames
+    } else {
+        ADAPTIVE_SCALE_DEFAULT_WINDOW
+    }
+}
+
+priv fn push_sample(mut a: AdaptiveScaleController, encode_ms: f64) -> f64 {
+    let cap: u64 = window_cap(a)
+    if a.window.len() >= cap {
+        for i in 1u64..a.window.len() {
+            a.window[i - 1u64] = a.window[i]
+        }
+        let last: u64 = a.window.len() - 1u64
+        a.window[last] = encode_ms
+    } else {
+        a.window.push(encode_ms)
+    }
+    let sum: f64 = 0.0f64
+    for i in 0u64..a.window.len() {
+        sum = sum + a.window[i]
+    }
+    a.rolling_enc_ms = sum / a.window.len().to_f64()
+    a.rolling_enc_ms
+}
+
+priv fn elapsed_us(now_us: u64, then_us: u64) -> u64 {
+    if now_us >= then_us { now_us - then_us } else { 0u64 }
+}
+
+/// Records one frame's encode duration and decides whether active resolution should switch.
+pub fn AdaptiveScaleController.observe_encode(
+    mut a: AdaptiveScaleController,
+    now_us: u64,
+    encode_ms: f64,
+    dirty_pct: f32,
+    has_dirty: bool,
+) -> ScaleDecision {
+    if !a.can_scale {
+        return ScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: false }
+    }
+    if std.f64.is_nan(encode_ms) || std.f64.is_infinite(encode_ms) || encode_ms < 0.0f64 {
+        return ScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: a.scaled_down }
+    }
+    let avg: f64 = push_sample(mut a, encode_ms)
+    if !a.scaled_down {
+        if encode_ms > a.cfg.high_encode_ms || avg > a.cfg.high_encode_ms {
+            a.over_streak += 1u64
+        } else {
+            a.over_streak = 0u64
+        }
+        let dwell_ok: bool = !a.has_last_switch || elapsed_us(now_us, a.last_switch_us) >= a.cfg.settle_duration_us
+        if dwell_ok && a.over_streak >= a.cfg.trigger_frames && avg > a.cfg.high_encode_ms {
+            a.scaled_down = true
+            a.active_w = a.cfg.scaled_width
+            a.active_h = a.cfg.scaled_height
+            a.has_last_switch = true
+            a.last_switch_us = now_us
+            a.has_settle_since = false
+            a.over_streak = 0u64
+            a.window.clear()
+            a.switches += 1u64
+            return ScaleDecision { changed: true, width: a.active_w, height: a.active_h, scaled_down: true }
+        }
+        return ScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: false }
+    }
+
+    let projected_native_ms: f64 = avg / a.pixel_ratio
+    let low_load_threshold: f64 = a.cfg.high_encode_ms - ADAPTIVE_SCALE_DEFAULT_HYSTERESIS_MS
+    let dirty_valid: bool = has_dirty && !std.f32.is_nan(dirty_pct) && !std.f32.is_infinite(dirty_pct)
+    let settled: bool = (dirty_valid && dirty_pct < ADAPTIVE_SCALE_IDLE_DIRTY_PCT)
+        || (a.window.len() >= a.cfg.trigger_frames && projected_native_ms < low_load_threshold)
+
+    if settled {
+        if !a.has_settle_since {
+            a.has_settle_since = true
+            a.settle_since_us = now_us
+        } else if elapsed_us(now_us, a.settle_since_us) >= a.cfg.settle_duration_us {
+            a.scaled_down = false
+            a.active_w = a.cfg.native_width
+            a.active_h = a.cfg.native_height
+            a.has_last_switch = true
+            a.last_switch_us = now_us
+            a.has_settle_since = false
+            a.over_streak = 0u64
+            a.window.clear()
+            a.switches += 1u64
+            return ScaleDecision { changed: true, width: a.active_w, height: a.active_h, scaled_down: false }
+        }
+    } else {
+        a.has_settle_since = false
+    }
+    ScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: true }
+}
+
+/// Notifies controller that desktop produced no new frame; snaps back to native after settle.
+pub fn AdaptiveScaleController.observe_idle(mut a: AdaptiveScaleController, now_us: u64) -> ScaleDecision {
+    if !a.can_scale || !a.scaled_down {
+        return ScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: a.scaled_down }
+    }
+    if !a.has_settle_since {
+        a.has_settle_since = true
+        a.settle_since_us = now_us
+        return ScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: true }
+    }
+    if elapsed_us(now_us, a.settle_since_us) >= a.cfg.settle_duration_us {
+        a.scaled_down = false
+        a.active_w = a.cfg.native_width
+        a.active_h = a.cfg.native_height
+        a.has_last_switch = true
+        a.last_switch_us = now_us
+        a.has_settle_since = false
+        a.over_streak = 0u64
+        a.window.clear()
+        a.switches += 1u64
+        return ScaleDecision { changed: true, width: a.active_w, height: a.active_h, scaled_down: false }
+    }
+    ScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: true }
+}
+
+pub fn AdaptiveScaleController.stats(a: AdaptiveScaleController) -> AdaptiveScaleStats {
+    AdaptiveScaleStats {
+        enabled: a.cfg.enabled
+        scaled_down: a.scaled_down
+        native_width: a.cfg.native_width
+        native_height: a.cfg.native_height
+        active_width: a.active_w
+        active_height: a.active_h
+        switches: a.switches
+        threshold_ms: a.cfg.high_encode_ms
+        settle_ms: a.cfg.settle_duration_us / 1000u64
+        rolling_enc_ms: std.f64.round(a.rolling_enc_ms * 1000.0f64) / 1000.0f64
+    }
+}

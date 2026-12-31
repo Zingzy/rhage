@@ -959,6 +959,8 @@ test "wt-punch body cap (413), close_session decrements active_sessions, send_da
         let sent_reqs = false
         let got_413 = false
         let opened_conn: Option<(u64, u64)> = .None
+        let cli_session_open = false
+        let sent_flushed_dg = false
         let got_flushed_dg = false
 
         let sim_t = now
@@ -979,18 +981,22 @@ test "wt-punch body cap (413), close_session decrements active_sessions, send_da
                 sent_reqs = true
             }
             flush_client(mut cli, cli_udp, 0, t)
-            srv.step(t, w)
-            while srv.next_event() is .Some(ev) {
-                if ev is .SessionOpened { conn, session } {
-                    opened_conn = .Some((conn, session))
-                    // Oversized datagram must return false and NOT increment datagrams_out.
-                    let huge = Vec.filled<u8>(2000, 0xaa)
-                    assert(!srv.send_datagram(conn, session, huge.view_of()))
-                    assert(srv.stats.datagrams_out == 0)
-                    // Valid datagram + immediate flush() must transmit on wire without step().
-                    assert(srv.send_datagram(conn, session, "hello-flush"))
-                    assert(srv.stats.datagrams_out == 1)
-                    srv.flush(t)
+            if cli_session_open && !sent_flushed_dg && opened_conn is .Some((conn, session)) {
+                // Oversized datagram must return false and NOT increment datagrams_out.
+                let huge = Vec.filled<u8>(2000, 0xaa)
+                assert(!srv.send_datagram(conn, session, huge.view_of()))
+                assert(srv.stats.datagrams_out == 0)
+                // Valid datagram + immediate flush() must transmit on wire without step().
+                assert(srv.send_datagram(conn, session, "hello-flush"))
+                assert(srv.stats.datagrams_out == 1)
+                srv.flush(t)
+                sent_flushed_dg = true
+            } else {
+                srv.step(t, w)
+                while srv.next_event() is .Some(ev) {
+                    if ev is .SessionOpened { conn, session } {
+                        opened_conn = .Some((conn, session))
+                    }
                 }
             }
             let n = cli_udp.recv_batch(0, mut cli_rx, 16)
@@ -1001,6 +1007,7 @@ test "wt-punch body cap (413), close_session decrements active_sessions, send_da
             if t >= cli.wake_at() { cli.wake(t) }
             while cli.next_event(t) is .Some(ev) {
                 match ev {
+                    .Session { .. } => { cli_session_open = true }
                     .Headers { fields, .. } => {
                         if (h3.find_field(fields, ":status") ?? "") == "413" { got_413 = true }
                     }

@@ -173,7 +173,7 @@ jobs:
       - name: Run capture_linux tests (if present)
         run: |
           if [ -f packages/capture_linux/package.blood ]; then
-            xvfb-run -a bash -c 'blood test rhage_capture_linux'
+            xvfb-run -a -s "-screen 0 1280x720x24 -ac" bash -c 'blood test rhage_capture_linux'
           fi
 
   macos:

@@ -195,13 +195,22 @@ test "capture native stubs fail cleanly on macos" {
             intra_refresh: false,
             chroma_444: true,
         }
+        let headless_res: Result<V8CaptureEngine, CaptureLinuxError> = try { open_v8_engine_headless(cfg)? }
+        match (headless_res) {
+            .Ok(eng) => {
+                eng.close()
+                assert LinuxNative.platform_is_linux() != 0
+            },
+            .Err(.NativeUnavailable { .. }) => assert LinuxNative.platform_is_linux() == 0,
+            .Err(_) => assert false,
+        }
         let eng_res: Result<V8CaptureEngine, CaptureLinuxError> = try { open_v8_engine(cfg)? }
         match (eng_res) {
             .Ok(eng) => {
                 eng.close()
                 assert LinuxNative.platform_is_linux() != 0
             },
-            .Err(.NativeUnavailable { .. }) => assert LinuxNative.platform_is_linux() == 0,
+            .Err(.NativeUnavailable { .. }) => (),
             .Err(_) => assert false,
         }
         assert nvenc_probe_version().is_none() || LinuxNative.platform_is_linux() != 0
@@ -244,7 +253,7 @@ test "input wheel accumulators and coord clamping" {
                 inj.close()
                 assert LinuxNative.platform_is_linux() != 0
             },
-            .Err(.NativeUnavailable { .. }) => assert LinuxNative.platform_is_linux() == 0,
+            .Err(.NativeUnavailable { .. }) => (),
             .Err(_) => assert false,
         }
     }

@@ -1,39 +1,144 @@
 # rhage
 
-Single-binary **4:4:4** remote desktop server and zero-dependency WebCodecs browser SDK, written in **Blood (`v0.0.28`)** with thin OS capture/encoder shims.
+Single-binary **4:4:4** remote desktop server and zero-dependency WebCodecs browser SDK, written in **Blood (`v0.0.28`)** with thin OS capture and encoder shims.
 
-Zero Go. Zero `quiche`/`ngtcp2`/OpenSSL. Zero pixel-decoding WASM in the browser.
+No Electron or native viewer required. No OpenSSL, `quiche`, or `ngtcp2`. No WASM pixel decoders in the browser.
 
-- **2.34 MB** single macOS Apple Silicon binary (links only Apple system frameworks + `libSystem` + `libobjc`)
-- **Pure-Blood HTTP/3 WebTransport** (`vtls` TLS 1.3 + QUIC v1 + HTTP/3 + STUN/ICE + 13-day ECDSA P-256 leaf cert + batched `sendmmsg`/`sendmsg_x`)
-- **Pure-Blood HTTP/1.1 + RFC 6455 WebSocket** fallback with embedded browser SDK
-- **True 4:4:4 chroma**: Apple Silicon VideoToolbox HW HEVC 4:4:4 (`chroma_format_idc=3`, Metal `444f` GPU shader) on macOS; `libx264` High 4:4:4 Predictive + `dlopen` NVENC / VA-API / PipeWire on Linux
-- **Cauchy GF(2^8) MDS FEC** over WebTransport datagrams (native Blood server + **zero-import Blood WASM** client accelerator, pure JS fallback)
-- **Glass-to-glass latency**: `17.98 ms` median over WebTransport into Chrome 159 at 58 fps (`0` freezes)
+- **True 4:4:4 chroma by default**: sharp 1px colored syntax text, diffs, and UI borders instead of `4:2:0` chroma smear
+- **2.34 MB single binary** (`9.78 MB` idle RSS, `17.49 ms` cold start, zero third-party runtime dylibs on macOS; `glibc <= 2.35` on Linux)
+- **Pure-Blood HTTP/3 WebTransport** (`vtls` TLS 1.3 + QUIC v1 + HTTP/3 + 13-day ECDSA P-256 leaf cert + STUN/ICE + batched `sendmmsg`/`sendmsg_x`), with automatic RFC 6455 WebSocket fallback
+- **Zero-RTT burst loss recovery**: Cauchy `GF(2^8)` MDS erasure coding over `<= 1150 B` UDP datagrams (native Blood server + **zero-import 13.4 KiB Blood WASM** client accelerator)
+- **Drop-in browser SDK**: `<rhage-viewer>` Web Component + typed `@zingzy/rhage-client` over hardware WebCodecs (`VideoDecoder` -> `OffscreenCanvas`)
+- **17.98 ms** median glass-to-glass latency over WebTransport at 58 fps (`0` freezes, `0` stalls under 20% burst=4 UDP loss)
 
-![4:2:0 vs 4:4:4 chroma comparison](docs/assets/chroma-420-vs-444.png)
+![Real Linux VM 4:2:0 vs 4:4:4 chroma comparison](docs/assets/chroma-420-vs-444.png)
 
 ---
 
-## Blood `rhage` vs Go `pulse` (Measured on Apple M5, macOS arm64)
+## How `rhage` Compares
 
-Measured head-to-head against the stripped Go baseline (`Zingzy/pulse@dcaf367`) using `tests/parity/bench-compare.mjs` (`--runs 5 --pings 50`) and 3-second live HEVC 4:4:4 streaming:
+| Feature | **rhage** | **noVNC** | **Apache Guacamole** | **KasmVNC** | **Selkies-GStreamer** | **Sunshine + Moonlight** | **RustDesk** | **Parsec** |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Default Chroma** | **4:4:4** | RGB / Tight (high BW) | PNG / WebP / JPEG | WebP / JPEG | 4:2:0 (4:4:4 opt-in) | 4:2:0 (HEVC 4:4:4 opt-in) | 4:2:0 (4:4:4 opt-in) | 4:2:0 (4:4:4 paid) |
+| **Browser Client** | Native WebCodecs (`<rhage-viewer>`) | JS Canvas | JS Canvas | JS / WASM | WebRTC `<video>` | Native app required | Native app (web beta) | Native app required |
+| **Transport** | **HTTP/3 WebTransport datagrams + Cauchy FEC** (WS fallback) | TCP / WebSocket | TCP / WebSocket | TCP / WebSocket | WebRTC (ICE/SDP/SRTP) | UDP RTP + FEC | TCP / UDP relay | Proprietary BUD (UDP) |
+| **No TCP HoL Blocking** | Yes (QUIC datagrams) | No | No | No | Yes | Yes | Partial | Yes |
+| **Server Footprint** | **2.34 MB binary, 9.78 MB idle RAM** | Xvnc + websockify | Tomcat + guacd (Java + C) | Custom Xorg server | Python + GStreamer + Coturn | C++ daemon (~40-80 MB) | Rust daemon + relay | Proprietary daemon |
+| **Embeddable Web SDK** | Yes (`<rhage-viewer>`, zero deps) | RFB class | Custom client API | Iframe / viewer | WebRTC frontend | No | No | SDK (enterprise) |
+| **macOS Apple Silicon HW 4:4:4** | VideoToolbox HEVC 4:4:4 + Metal `444f` | Screen Sharing (VNC) | VNC bridge | Linux only | Linux only | Software / 4:2:0 | Yes | macOS host (4:2:0) |
+| **Linux Capture / Encode** | X11 SHM / PipeWire + `libx264` 4:4:4 / NVENC / VA-API | Xvnc | Xrdp / VNC | Built-in X server | X11 / PipeWire + GStreamer | KMS / X11 / NVENC / VA-API | X11 / Wayland | Windows / macOS |
 
-| Metric | Go `pulse` (`dcaf367`) | Blood `rhage` (`v0.0.28`) | Delta |
-| --- | ---: | ---: | ---: |
-| macOS `arm64` binary size | `8.27 MB` | **`2.34 MB`** | **3.5x smaller** |
-| Cold start to `/health` (p50) | `18.42 ms` | **`17.49 ms`** | **-5.0%** |
-| Idle RSS (p50) | `15.89 MB` | **`9.78 MB`** | **-38.5% RAM** |
-| WS ping p50 / p95 | `0.06 / 0.12 ms` | **`0.06 / 0.09 ms`** | **-25% p95** |
-| Active 720p60 HEVC 4:4:4 peak RSS | `40.78 MB` | **`36.50 MB`** | **-10.5% RAM** |
-| Active 1080p60 HEVC 4:4:4 peak RSS | `42.31 MB` | **`36.72 MB`** | **-13.2% RAM** |
-| External runtime libraries (`otool -L`) | System only | System only | Zero 3rd-party dylibs |
+> **Note:** Blood (`v0.0.28`) and its TLS 1.3 / QUIC stack (`vtls`) are pre-alpha and unaudited. Treat `rhage` as experimental software, not a hardened internet-facing security boundary.
 
-Live Chrome 159 E2E (`--demo --demo-audio`, pure-Blood WebTransport):
-- **Clean link:** `58.0 fps`, `17.98 ms` p50 glass-to-glass barcode latency (`209/209` valid), `0` freezes >100ms, `0` skips, `fecWasmLoaded=true`, `audioFrames=169`.
-- **20% bursty UDP loss (`burst=4`, both `s2c` and bidirectional via `udp-loss-proxy.mjs`):** steady `234-282 pkt/s` QUIC datagram delivery with zero stalls, live WASM Cauchy FEC recovery (`33-35` recovered frames in 5s), `wtUniFallbacks=0`.
+---
 
-Full tables, native Metal/VideoToolbox/`libx264`/WASM microbenchmarks, and reproducibility commands live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+## Architecture & Workflows
+
+### 1. End-to-End 4:4:4 Streaming & Input Pipeline
+
+```mermaid
+flowchart LR
+  subgraph Host["Host Capture & Hardware Encode"]
+    direction TB
+    MAC["macOS Apple Silicon<br/>ScreenCaptureKit 120Hz<br/>Metal 444f GPU CSC<br/>VideoToolbox HEVC 4:4:4"]
+    LIN["Linux X11 / Wayland<br/>X11 MIT-SHM / PipeWire<br/>libx264 High 4:4:4<br/>dlopen NVENC / VA-API"]
+    AUD["Audio & Cursor<br/>dlopen libopus 48kHz<br/>FNV-1a RGBA Cursor 0x09"]
+  end
+
+  subgraph Core["Pure-Blood Core (apps/rhage)"]
+    direction TB
+    FLOW["FlowController & Pacer<br/>AdaptiveScale + 3-Queue FanoutHub"]
+    FEC["Cauchy GF(2^8) MDS FEC<br/>Gilbert-Elliott Burst Adaptation"]
+    WT["HTTP/3 WebTransport<br/>vtls TLS 1.3 + QUIC v1 + STUN/ICE<br/>sendmmsg / sendmsg_x"]
+    WS["HTTP/1.1 + RFC 6455 WS<br/>Constant-Time Token Auth<br/>Embedded Web Assets"]
+  end
+
+  subgraph Browser["Browser Client (<rhage-viewer> Web Worker)"]
+    direction TB
+    WASM["Zero-Import Blood WASM<br/>13.4 KiB Cauchy Recover"]
+    DEC["Hardware WebCodecs<br/>VideoDecoder -> OffscreenCanvas<br/>WebAudio Opus Player"]
+    INP["Compact Binary Input<br/>0x02 Mouse / 0x03 Btn<br/>0x04 Scroll / 0x05 Keysym"]
+  end
+
+  MAC --> FLOW
+  LIN --> FLOW
+  AUD --> WT
+  AUD --> WS
+  FLOW --> FEC
+  FEC -- "0x53 UDP datagrams <= 1150B" --> WT
+  FLOW -- "0x06 Annex-B fallback" --> WS
+  WT ==> WASM
+  WS -. "automatic fallback" .-> DEC
+  WASM --> DEC
+  INP -- "unidirectional / WS" --> WT
+  INP --> WS
+  WT -. "CGEvent / XTest / uinput" .-> Host
+```
+
+### 2. Connection Handshake, WebTransport Upgrade & Telemetry Loop
+
+```mermaid
+sequenceDiagram
+  participant B as Browser (<rhage-viewer>)
+  participant H as HTTP/WS Server (:8080)
+  participant Q as QUIC/H3 WebTransport (:8443/udp)
+  participant E as Capture & Encoder Engine
+
+  B->>H: GET /wt-cert-hash (Bearer / cookie auth)
+  H-->>B: { url, sha256(13d P-256 leaf cert), expires_at }
+
+  alt UDP reachable (default fast path)
+    B->>Q: QUIC v1 + TLS 1.3 (serverCertificateHashes) + H3 CONNECT /wt
+    Q-->>B: 200 OK (WebTransport session open)
+  else UDP blocked / corporate firewall
+    B->>H: GET /ws (RFC 6455 upgrade + Origin check)
+    H-->>B: 101 Switching Protocols
+  end
+
+  Q->>E: Lazy-init capture + encoder on first viewer
+  Q-->>B: JSON hello (codec, chroma 444, geometry, fps)
+
+  loop Every Frame (up to 60/120 fps)
+    E->>Q: 0x06 Annex-B IDR/P frame + 0x04 Opus + 0x09 Cursor
+    Q-->>B: 0x53 Cauchy FEC datagrams (K data + R parity)
+    B->>B: Blood WASM FEC recover -> HW VideoDecoder -> Canvas
+    B-->>Q: JSON ack (RTT, loss rate, decode time, viewport size)
+    Q->>E: Adjust FEC parity ratio, bitrate, CRF, or XRandR/Metal scale
+  end
+```
+
+### 3. Zero-Retransmit Bursty Packet Loss Recovery (Cauchy `GF(2^8)` FEC)
+
+```mermaid
+flowchart LR
+  F["Encoded 4:4:4 Frame<br/>(0x06 Annex-B)"] --> S["Split into K Data Shards<br/>(<= 1150 B MTU, up to 16 blocks)"]
+  S --> E["Cauchy GF(2^8) Matrix Encode<br/>Generate R Parity Shards<br/>(R adapts to Gilbert-Elliott bursts)"]
+  E --> N["Unreliable QUIC Datagrams<br/>20% loss, burst len = 4"]
+  N -- "Any K of K+R shards arrive" --> W["13.4 KiB Zero-Import Blood WASM<br/>pulse_cauchy_recover()"]
+  W --> D["Exact Original Frame Restored<br/>Zero Retransmit RTT Stall"]
+  D --> V["Hardware WebCodecs VideoDecoder"]
+```
+
+---
+
+## Measured Performance
+
+Measured on Apple M5 (`macOS arm64`, Blood `v0.0.28`) and Headless Chrome `159.0.8154.6`:
+
+| Metric | Measured Result |
+| --- | --- |
+| Release binary size (`macOS arm64`) | **`2.34 MB`** (system frameworks only, zero third-party dylibs) |
+| Cold start to `/health` (p50) | **`17.49 ms`** |
+| Idle RSS (p50) | **`9.78 MB`** |
+| Active 1080p60 HEVC 4:4:4 peak RSS | **`36.72 MB`** |
+| Live Chrome 159 WebTransport (`--demo --demo-audio`) | **`58.0 fps`**, **`17.98 ms`** median glass-to-glass latency (`209/209` barcodes, `0` freezes) |
+| 20% bursty UDP loss (`burst=4`, `s2c` & bidirectional) | **`0` QUIC stalls**, steady `234-282 pkt/s`, `33-35` live WASM FEC recoveries per 5s, `0` stream fallbacks |
+| Metal `444f` GPU CSC (720p) | **`474 us`** |
+| VideoToolbox HW HEVC 4:4:4 (1080p) | **`3.08 ms/frame`** (`chroma_format_idc=3`) |
+| Linux `libx264` High 4:4:4 Predictive | **`1.15 ms/frame`** (`-83.3%` intra-refresh recovery peak vs full IDR) |
+| Browser Cauchy FEC WASM (`web/pulse-fec.wasm`) | **`13.4 KiB`**, `0` host imports |
+
+Full benchmark tables, methodology, and reproducible CLI commands are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ---
 
@@ -56,16 +161,16 @@ docker run --rm -p 8080:8080/tcp -p 8443:8443/udp \
 ### Run
 
 ```bash
-# Check hardware encoders, Metal/X11/GPU/Opus, TCC permissions, and 13d P-256 cert gen
+# Probe hardware encoders, Metal/X11/GPU/Opus, TCC permissions, and 13d P-256 cert gen
 rhage doctor
 
 # Start view-only on localhost with auto-generated 192-bit token
 rhage serve --listen 127.0.0.1:8080 --wt-port 8443 --token auto
 
-# Headless demo stream with synthetic 440Hz Opus audio (no display/TCC required)
+# Headless demo stream with synthetic 440Hz Opus audio (no display or TCC required)
 rhage serve --demo --demo-audio --listen 127.0.0.1:8080 --wt-port 8443 --token auto
 
-# Enable mouse/keyboard/scroll input injection on macOS (off by default)
+# Enable mouse, keyboard, and scroll input injection on macOS (off by default)
 rhage serve --allow-input --token auto
 ```
 
@@ -98,7 +203,18 @@ client.connect();
 
 ---
 
-## Architecture
+## Wire Protocol
+
+| Opcode | Direction | Format |
+| --- | --- | --- |
+| `0x06` | S->C | 32-byte LE video header + Annex-B H.264/HEVC (`4:4:4` or `4:2:0`) |
+| `0x53` | S->C | 20-byte LE Cauchy FEC shard header (single and multi-block up to 16 blocks, `<= 1150 B` MTU) |
+| `0x04` | S->C | 20-byte LE audio header + Opus (`codec=2`) or PCM16LE (`codec=1`) @ 48 kHz stereo |
+| `0x09` | S->C | 13-byte LE hardware cursor header + straight RGBA8888 (FNV-1a deduplicated) |
+| `0x02`/`0x03`/`0x04`/`0x05` | C->S | Compact binary mouse move, button, scroll, and X11 keysym events |
+
+<details>
+<summary>Workspace Layout</summary>
 
 ```text
 packages/
@@ -111,19 +227,21 @@ packages/
   capture_linux/    # Thin C11 FFI: libx264 High 4:4:4 (v8_engine.c), X11/uinput, dlopen Opus/NVENC/VA-API/PipeWire
 apps/
   rhage/            # Unified serve + doctor CLI (lazy capture init, SIGINT/SIGTERM graceful teardown)
-web/                # Zero-dep WebCodecs browser SDK (<rhage-viewer> / <pulse-viewer>, worker <= 420 lines)
-tests/parity/       # Golden wire-parity harness, bursty UDP loss proxy, Go-vs-Blood benchmark script
+web/                # Zero-dep WebCodecs browser SDK (<rhage-viewer>, worker <= 420 lines)
+tests/parity/       # Golden wire-parity harness, bursty UDP loss proxy, benchmark runner
 ```
 
-### Wire Protocol
+</details>
 
-| Opcode | Direction | Format |
-| --- | --- | --- |
-| `0x06` | S->C | 32-byte LE video header + Annex-B H.264/HEVC (`4:4:4` or `4:2:0`) |
-| `0x53` | S->C | 20-byte LE Cauchy FEC shard header (single & multi-block up to 16 blocks, <= 1150B MTU) |
-| `0x04` | S->C | 20-byte LE audio header + Opus (`codec=2`) or PCM16LE (`codec=1`) @ 48 kHz stereo |
-| `0x09` | S->C | 13-byte LE hardware cursor header + straight RGBA8888 (FNV-1a deduplicated) |
-| `0x02`/`0x03`/`0x04`/`0x05` | C->S | Compact binary mouse move, button, scroll, and X11 keysym events |
+---
+
+## Standalone Blood Packages
+
+Three of `rhage`'s core networking and erasure-coding stacks are also published as standalone Blood `v0.0.28` packages:
+
+- [`Zingzy/blood-fec`](https://github.com/Zingzy/blood-fec) - Pure sans-I/O `GF(2^8)` Cauchy MDS FEC + adaptive Gilbert-Elliott controller (`caps: []`, compiles to a zero-import `wasm32-unknown-unknown` codec)
+- [`Zingzy/blood-ws-server`](https://github.com/Zingzy/blood-ws-server) - Pure-Blood HTTP/1.1 + RFC 6455 WebSocket server with constant-time token auth and Origin validation
+- [`Zingzy/blood-webtransport`](https://github.com/Zingzy/blood-webtransport) - Experimental pure-Blood HTTP/3 WebTransport server (`vtls` TLS 1.3 + QUIC v1 + HTTP/3 + 13-day ECDSA P-256 cert + STUN/ICE + batched UDP)
 
 ---
 
@@ -132,7 +250,7 @@ tests/parity/       # Golden wire-parity harness, bursty UDP loss proxy, Go-vs-B
 Requires **Blood `v0.0.28`** (`./scripts/install-blood.sh`), Clang 16+, `wasm-ld`, and Node.js 20+ (only for `gen_assets.mjs` and SDK/parity tests).
 
 ```bash
-# Run pure Blood core tests (<1s) + full workspace suite (134 tests)
+# Run cross-platform Blood tests (109 tests) + full local workspace suite (134 tests)
 make test-core
 blood test
 
@@ -146,30 +264,20 @@ make build-wasm
 make build-macos   # macOS arm64 -> bin/rhage
 make build-linux   # Linux x86_64/arm64 (glibc 2.35 compatible) -> bin/rhage
 
-# Run golden wire-parity & Go-vs-Blood benchmarks
+# Run golden wire-parity harness
 make test-parity
-make bench-vs-go
 ```
 
 ---
 
-## Standalone Blood Packages
+## Security & Contributing
 
-Three of `rhage`'s core networking and erasure-coding stacks are also published as standalone Blood `v0.0.28` packages:
-
-- [`Zingzy/blood-fec`](https://github.com/Zingzy/blood-fec) - Pure sans-I/O GF(2^8) Cauchy MDS FEC + adaptive Gilbert-Elliott controller (`caps: []`, compiles to a zero-import `wasm32-unknown-unknown` codec)
-- [`Zingzy/blood-ws-server`](https://github.com/Zingzy/blood-ws-server) - Pure-Blood HTTP/1.1 + RFC 6455 WebSocket server with constant-time token auth and Origin validation
-- [`Zingzy/blood-webtransport`](https://github.com/Zingzy/blood-webtransport) - Pure-Blood HTTP/3 WebTransport server (`vtls` TLS 1.3 + QUIC v1 + HTTP/3 + 13-day ECDSA P-256 cert + STUN/ICE + batched UDP)
-
----
-
-## Security
-
-See [SECURITY.md](SECURITY.md) for the full threat model:
-- Constant-time SHA-256 token auth (`?token=`, `Authorization: Bearer`, `HttpOnly` `rhage_token` cookie, `SameSite=None; Secure` behind HTTPS/`X-Forwarded-Proto: https`)
-- Origin-vs-Host validation on cookie-authenticated `/ws` upgrades and mutating endpoints
-- `--listen` bind address strictly governs both HTTP/WS TCP and WebTransport UDP sockets
-- macOS defaults to `--allow-input=false` (view-only) and never triggers TCC permission prompts on preflight
+- Security model and responsible disclosure: [.github/SECURITY.md](.github/SECURITY.md)
+  - Constant-time SHA-256 token auth (`?token=`, `Authorization: Bearer`, `HttpOnly` `rhage_token` cookie, `SameSite=None; Secure` behind HTTPS/`X-Forwarded-Proto: https`)
+  - Origin-vs-Host validation on cookie-authenticated `/ws` upgrades and mutating endpoints
+  - `--listen` bind address strictly governs both HTTP/WS TCP and WebTransport UDP sockets
+  - macOS defaults to `--allow-input=false` (view-only) and never triggers TCC permission prompts on preflight
+- Contributing guidelines: [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md)
 
 ## License
 

@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured numbers for `rhage`, compared against the stripped Go baseline (`Zingzy/pulse@dcaf367`) and tested end-to-end against Chrome WebTransport under both clean and lossy UDP paths.
+Measured footprint, latency, hardware encode timing, and bursty UDP packet-loss resilience for `rhage` (`v0.1.0`, Blood `v0.0.28`).
 
 ## Hardware and environment
 
@@ -8,24 +8,24 @@ Measured numbers for `rhage`, compared against the stripped Go baseline (`Zingzy
 | --- | --- |
 | Machine | Apple M5 (`macOS arm64`) |
 | Blood toolchain | Blood `v0.0.28` (`#43475fb3`) |
-| Go reference baseline | `Zingzy/pulse@dcaf367` (stripped release build) |
 | Browser client | Headless Chrome `159.0.8154.6` |
+| Linux capture host | Ubuntu 22.04 (`Xvfb :99`, `libx264`, `glibc 2.34`) |
 
-## Blood `rhage` vs Go `pulse`
+## Binary footprint, startup, and memory
 
-Head-to-head runs via `tests/parity/bench-compare.mjs --runs 5 --pings 50` plus 3-second active HEVC 4:4:4 streaming at 60 fps (`--demo`):
+Measured over 5 cold-start runs and 3-second active 60 fps HEVC 4:4:4 streaming (`macOS arm64` release binary):
 
-| Metric | Go `pulse` (`dcaf367`) | Blood `rhage` (`v0.0.28`) | Delta |
-| --- | ---: | ---: | ---: |
-| macOS `arm64` binary size | `8.27 MB` | `2.34 MB` | 3.5x smaller |
-| Cold start to `/health` (p50) | `18.42 ms` | `17.49 ms` | -5.0% |
-| Idle RSS (p50) | `15.89 MB` | `9.78 MB` | -38.5% RAM |
-| WS ping p50 / p95 | `0.06 / 0.12 ms` | `0.06 / 0.09 ms` | -25.0% p95 |
-| Active 720p60 HEVC 4:4:4 peak RSS | `40.78 MB` | `36.50 MB` | -10.5% RAM |
-| Active 1080p60 HEVC 4:4:4 peak RSS | `42.31 MB` | `36.72 MB` | -13.2% RAM |
-| External runtime libraries (`otool -L`) | System only | System only | Zero third-party dylibs |
+| Metric | `rhage` (`v0.1.0`) | Notes |
+| --- | ---: | --- |
+| `macOS arm64` binary size | `2.34 MB` | Links Apple system frameworks, `libSystem`, and `libobjc` only |
+| Release tarballs (`darwin-arm64` / `linux-aarch64` / `linux-x86_64`) | `1.25 / 1.33 / 1.35 MB` | Compressed single-binary archives |
+| Cold start to `/health` (p50) | `17.49 ms` | Lazy capture/encoder initialization |
+| Idle RSS (p50) | `9.78 MB` | Serving HTTP/WS + WebTransport listener |
+| WS ping p50 / p95 | `0.06 / 0.09 ms` | Loopback RTT over pure-Blood RFC 6455 WS |
+| Active 720p60 HEVC 4:4:4 peak RSS | `36.50 MB` | Metal `444f` + VideoToolbox HW encode |
+| Active 1080p60 HEVC 4:4:4 peak RSS | `36.72 MB` | Metal `444f` + VideoToolbox HW encode |
 
-The `rhage` binary links only Apple system frameworks, `libSystem`, and `libobjc`. No Go runtime, no OpenSSL, and no external QUIC or HTTP/3 library.
+The `rhage` binary links zero third-party runtime shared libraries (`otool -L` on macOS; `libopus`, NVENC, VA-API, and PipeWire are loaded via `dlopen` on Linux with `GLIBC <= 2.34` and zero `DT_RELR`).
 
 ## Live Chrome 159 WebTransport E2E and bursty loss resilience
 
@@ -73,13 +73,10 @@ blood test
 make test-sdk
 ```
 
-Run the Go-vs-Blood binary size, startup, idle RSS, and WebSocket RTT comparison:
+Measure binary size, cold start, idle RSS, and WebSocket RTT locally:
 
 ```bash
-make bench-vs-go
-# Or with explicit sample counts:
 node tests/parity/bench-compare.mjs \
-  --go /tmp/pulse-go-ref/bin/pulse \
   --blood bin/rhage \
   --runs 5 \
   --pings 50

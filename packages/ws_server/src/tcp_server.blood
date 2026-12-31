@@ -1,0 +1,741 @@
+/// Non-blocking poll-driven concurrent HTTP/1.1 + RFC 6455 TCP server.
+namespace rhage.ws_server.tcp_server
+
+pub const LISTENER_TOKEN: u64 = 9_223_372_036_854_775_808
+pub const DEFAULT_MAX_OUTBOX_BYTES: u64 = 8_388_608
+pub const DEFAULT_IDLE_TIMEOUT_NS: u64 = 30_000_000_000
+pub const MAX_PIPELINED_REQUESTS_PER_STEP: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub struct TcpServerConfig {
+    pub max_header_bytes: u64 = rhage.ws_server.http_router.DEFAULT_MAX_HEADER_BYTES
+    pub max_body_bytes: u64 = rhage.ws_server.http_router.DEFAULT_MAX_BODY_BYTES
+    pub ws_config: rhage.ws_server.ws.WsConfig = rhage.ws_server.ws.WsConfig {}
+    pub echo_ws: bool = false
+    pub max_conns: u64 = 256
+    pub max_outbox_bytes: u64 = DEFAULT_MAX_OUTBOX_BYTES
+    pub idle_timeout_ns: u64 = DEFAULT_IDLE_TIMEOUT_NS
+}
+
+@derive(Eq, Show)
+pub enum WsClientEvent {
+    Connected { fd: i32 }
+    Text { fd: i32, text: str }
+    Binary { fd: i32, data: Vec<u8> }
+    Closed { fd: i32, code: u16, reason: str }
+}
+
+priv enum ConnMode {
+    HttpReading
+    HttpWriting { close_after: bool }
+    WsOpen { ws: rhage.ws_server.ws.WsServer, close_after: bool, close_emitted: bool }
+}
+
+priv struct ConnState {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    mode: ConnMode
+    token: u64
+    last_activity_ns: u64
+}
+
+pub struct TcpServer {
+    priv listener_fd: i32
+    pub port: u16
+    priv poll: std.sys.Poller
+    pub auth: rhage.ws_server.auth.TokenAuth
+    pub state: rhage.ws_server.http_router.ServerState
+    pub config: TcpServerConfig
+    priv conns: Map<i32, ConnState>
+    priv next_token: u64
+    priv token_to_fd: Map<u64, i32>
+    pub events: Vec<WsClientEvent>
+}
+
+@derive(Copy, Eq, Show)
+priv enum IoStep {
+    Moved(u64)
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn read_raw_fd(fd: i32, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 16_384)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_raw_fd(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: IoStep = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn watch_token(mut poll: std.sys.Poller, fd: i32, raw_tok: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_tok }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn alloc_token(mut s: TcpServer) -> u64 {
+    let tok = s.next_token
+    s.next_token += 1
+    if s.next_token == 0 || s.next_token == LISTENER_TOKEN {
+        s.next_token += 1
+    }
+    tok
+}
+
+priv fn teardown_conn(
+    mut s: TcpServer,
+    fd: i32,
+    move c: ConnState,
+    fallback_code: u16,
+    fallback_reason: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    let _ = s.token_to_fd.remove(c.token)
+    if c.mode is .WsOpen { ws, close_emitted, .. } {
+        if !close_emitted {
+            let code = ws.close_code ?? fallback_code
+            let reason = if ws.close_code.is_some() { ws.close_reason.clone() } else { fallback_reason.clone() }
+            s.events.push(.Closed { fd: fd, code: code, reason: reason })
+        }
+    }
+    std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+    close_raw_fd(fd)
+}
+
+priv fn interest_rw() -> std.sys.Interest {
+    std.sys.Interest.of(.Readable).with(.Writable)
+}
+
+priv fn flush_bytes(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: IoStep = loop (at: u64 = 0) {
+        if at >= buf.len() {
+            break .Moved(at)
+        }
+        match write_raw_fd(fd, buf, at) {
+            .Moved(n) => {
+                if n == 0 {
+                    break .Moved(at)
+                }
+                continue(at + n)
+            },
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            buf.consume(n)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Binds a non-blocking TCP listener on `host:port` and registers it on a fresh `std.sys.Poller`.
+pub fn TcpServer.bind(
+    host: std.sys.Ipv4Addr,
+    port: u16,
+    auth: rhage.ws_server.auth.TokenAuth,
+    state: rhage.ws_server.http_router.ServerState,
+    config: TcpServerConfig,
+) -> TcpServer needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(host, port), std.sys.ListenOptions {})?
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        },
+    }
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let listener_fd = std.os.into_raw(move listener)
+    if nb_err is .Some(err) {
+        close_raw_fd(listener_fd)
+        fail err
+    }
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            close_raw_fd(listener_fd)
+            fail err
+        },
+    }
+    if !watch_token(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw_fd(listener_fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, "listener poll register failed")
+    }
+    TcpServer {
+        listener_fd: listener_fd,
+        port: actual_port,
+        poll: poll,
+        auth: auth.clone(),
+        state: state.clone(),
+        config: config,
+        conns: Map.new(),
+        next_token: 1,
+        token_to_fd: Map.new(),
+        events: [],
+    }
+}
+
+priv fn accept_all(mut s: TcpServer) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let l = std.os.from_raw(s.listener_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                if s.conns.len() >= s.config.max_conns {
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+                let nb_ok = try {
+                    std.sys.Net.set_nonblocking(client, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let fd = std.os.into_raw(move client)
+                let tok = alloc_token(mut s)
+                if nb_ok && watch_token(mut s.poll, fd, tok, std.sys.Interest.of(.Readable)) {
+                    s.token_to_fd.insert(tok, fd)
+                    s.conns.insert(fd, ConnState {
+                        inbox: std.bytes.Bytes.with_capacity(4096),
+                        outbox: std.bytes.Bytes.with_capacity(4096),
+                        mode: .HttpReading,
+                        token: tok,
+                        last_activity_ns: std.perf.now_ns(),
+                    })
+                } else {
+                    close_raw_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn drain_ws_outbox(mut c: ConnState, mut ws: rhage.ws_server.ws.WsServer) {
+    if ws.has_tx() {
+        c.outbox.push_bytes(ws.tx_view())
+        ws.consume_tx(ws.tx_view().len())
+    }
+}
+
+priv fn drive_http(mut s: TcpServer, fd: i32, mut c: ConnState) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let steps: u64 = 0
+    loop {
+        match c.mode {
+            .HttpWriting { close_after } => {
+                let before_len = c.outbox.len()
+                if !flush_bytes(fd, mut c.outbox) {
+                    return false
+                }
+                if c.outbox.len() < before_len {
+                    c.last_activity_ns = std.perf.now_ns()
+                }
+                if s.config.max_outbox_bytes > 0 && c.outbox.len() > s.config.max_outbox_bytes {
+                    return false
+                }
+                if !c.outbox.is_empty() {
+                    return watch_token(mut s.poll, fd, c.token, std.sys.Interest.of(.Writable))
+                }
+                if close_after {
+                    return false
+                }
+                c.mode = .HttpReading
+                if c.inbox.is_empty() {
+                    return watch_token(mut s.poll, fd, c.token, std.sys.Interest.of(.Readable))
+                }
+                if steps >= MAX_PIPELINED_REQUESTS_PER_STEP {
+                    return watch_token(mut s.poll, fd, c.token, interest_rw())
+                }
+                continue
+            },
+            .HttpReading => {
+                if steps >= MAX_PIPELINED_REQUESTS_PER_STEP {
+                    let interest = if c.inbox.is_empty() { std.sys.Interest.of(.Readable) } else { interest_rw() }
+                    return watch_token(mut s.poll, fd, c.token, interest)
+                }
+                steps += 1
+                match rhage.ws_server.http_router.parse_http_request(c.inbox, s.config.max_header_bytes, s.config.max_body_bytes) {
+                    .NeedMore => return watch_token(mut s.poll, fd, c.token, std.sys.Interest.of(.Readable)),
+                    .HeaderTooLarge => {
+                        let resp = rhage.ws_server.http_router.HttpResponse.json(431, "Request Header Fields Too Large", "{\"error\":\"headers_too_large\"}\n")
+                        resp.encode_into(rhage.ws_server.http_router.EncodeOptions { close_conn: true }, mut c.outbox)
+                        c.inbox.clear()
+                        c.mode = .HttpWriting { close_after: true }
+                        continue
+                    },
+                    .PayloadTooLarge => {
+                        let resp = rhage.ws_server.http_router.HttpResponse.json(413, "Payload Too Large", "{\"error\":\"payload_too_large\"}\n")
+                        resp.encode_into(rhage.ws_server.http_router.EncodeOptions { close_conn: true }, mut c.outbox)
+                        c.inbox.clear()
+                        c.mode = .HttpWriting { close_after: true }
+                        continue
+                    },
+                    .NotImplemented { reason } => {
+                        let body = std.bytes.Bytes.with_capacity(64 + reason.len())
+                        body.push_str("{\"error\":")
+                        std.json.push_str(mut body, reason)
+                        body.push_str("}\n")
+                        let resp = rhage.ws_server.http_router.HttpResponse.json(501, "Not Implemented", std.bytes.Bytes.into_str_lossy(move body))
+                        resp.encode_into(rhage.ws_server.http_router.EncodeOptions { close_conn: true }, mut c.outbox)
+                        c.inbox.clear()
+                        c.mode = .HttpWriting { close_after: true }
+                        continue
+                    },
+                    .BadRequest { reason } => {
+                        let resp = rhage.ws_server.http_router.HttpResponse.bad_request(reason)
+                        resp.encode_into(rhage.ws_server.http_router.EncodeOptions { close_conn: true }, mut c.outbox)
+                        c.inbox.clear()
+                        c.mode = .HttpWriting { close_after: true }
+                        continue
+                    },
+                    .Complete { req, consumed } => {
+                        let head_only = req.method == "HEAD"
+                        let close_after = req.wants_close()
+                        c.inbox.consume(consumed)
+                        match rhage.ws_server.http_router.route_request(req, s.auth, mut s.state) {
+                            .Respond(resp) => {
+                                resp.encode_into(rhage.ws_server.http_router.EncodeOptions { head_only: head_only, close_conn: close_after }, mut c.outbox)
+                                if close_after {
+                                    c.inbox.clear()
+                                }
+                                c.mode = .HttpWriting { close_after: close_after }
+                                continue
+                            },
+                            .UpgradeWs { req: ws_req, set_cookies } => {
+                                let ws = rhage.ws_server.ws.WsServer.new(s.config.ws_config)
+                                let hdr_pairs = ws_req.header_pairs()
+                                let ok = try {
+                                    let _ = ws.accept_handshake(ws_req.method, hdr_pairs, .None, set_cookies)?
+                                    true
+                                } catch {
+                                    rhage.ws_server.ws.WsError { detail, .. } => {
+                                        let resp = rhage.ws_server.http_router.HttpResponse.bad_request(detail)
+                                        resp.encode_into(rhage.ws_server.http_router.EncodeOptions { close_conn: true }, mut c.outbox)
+                                        c.inbox.clear()
+                                        c.mode = .HttpWriting { close_after: true }
+                                        false
+                                    },
+                                }
+                                if !ok {
+                                    continue
+                                }
+                                drain_ws_outbox(mut c, mut ws)
+                                s.events.push(.Connected { fd: fd })
+                                c.mode = .WsOpen { ws: ws, close_after: false, close_emitted: false }
+                                if !c.inbox.is_empty() {
+                                    let leftover = c.inbox.view_range(0, c.inbox.len()).to_vec()
+                                    c.inbox.clear()
+                                    return drive_ws_input(mut s, fd, mut c, leftover)
+                                }
+                                return finish_ws_io(mut s.poll, fd, mut c, s.config.max_outbox_bytes)
+                            },
+                        }
+                    },
+                }
+            },
+            .WsOpen { .. } => return finish_ws_io(mut s.poll, fd, mut c, s.config.max_outbox_bytes),
+        }
+    }
+}
+
+priv fn finish_ws_io(mut poll: std.sys.Poller, fd: i32, mut c: ConnState, max_outbox_bytes: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let before_len = c.outbox.len()
+    if !flush_bytes(fd, mut c.outbox) {
+        return false
+    }
+    if c.outbox.len() < before_len {
+        c.last_activity_ns = std.perf.now_ns()
+    }
+    if max_outbox_bytes > 0 && c.outbox.len() > max_outbox_bytes {
+        return false
+    }
+    let close_after = match c.mode {
+        .WsOpen { close_after: ca, .. } => ca,
+        _ => false,
+    }
+    if !c.outbox.is_empty() {
+        let backpressured = max_outbox_bytes > 0 && c.outbox.len() > (max_outbox_bytes / 2)
+        let interest = if close_after || backpressured { std.sys.Interest.of(.Writable) } else { interest_rw() }
+        return watch_token(mut poll, fd, c.token, interest)
+    }
+    if close_after {
+        return false
+    }
+    watch_token(mut poll, fd, c.token, std.sys.Interest.of(.Readable))
+}
+
+priv fn drive_ws_input(mut s: TcpServer, fd: i32, mut c: ConnState, incoming: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let old_mode = std.mem.replace(mut c.mode, .HttpReading)
+    match move old_mode {
+        .WsOpen { ws, close_after, close_emitted } => {
+            let ws_events: Vec<rhage.ws_server.ws.WsEvent> = []
+            let emitted = close_emitted
+            let failed = try {
+                ws.receive(incoming, mut ws_events)?
+                false
+            } catch {
+                err => {
+                    ws.send_protocol_close(err)
+                    true
+                },
+            }
+            for ev in ws_events {
+                match ev {
+                    .Text(text) => {
+                        if s.config.echo_ws && (ws.phase is .Open) {
+                            let echo_err: Option<rhage.ws_server.ws.WsError> = try {
+                                ws.send_text(text)?
+                                .None
+                            } catch {
+                                err => .Some(err),
+                            }
+                            if echo_err is .Some(err) {
+                                ws.send_protocol_close(err)
+                                failed = true
+                            }
+                        }
+                        s.events.push(.Text { fd: fd, text: text.clone() })
+                    },
+                    .Binary(data) => {
+                        if s.config.echo_ws && (ws.phase is .Open) {
+                            let echo_err: Option<rhage.ws_server.ws.WsError> = try {
+                                ws.send_binary(data)?
+                                .None
+                            } catch {
+                                err => .Some(err),
+                            }
+                            if echo_err is .Some(err) {
+                                ws.send_protocol_close(err)
+                                failed = true
+                            }
+                        }
+                        s.events.push(.Binary { fd: fd, data: data.clone() })
+                    },
+                    .Close { code, reason } => {
+                        if !emitted {
+                            s.events.push(.Closed { fd: fd, code: code, reason: reason.clone() })
+                            emitted = true
+                        }
+                    },
+                    .Ping(_) | .Pong(_) => (),
+                }
+            }
+            drain_ws_outbox(mut c, mut ws)
+            let should_close = close_after || failed || (ws.phase is .Closed)
+            c.mode = .WsOpen { ws: ws, close_after: should_close, close_emitted: emitted }
+            finish_ws_io(mut s.poll, fd, mut c, s.config.max_outbox_bytes)
+        },
+        other => {
+            c.mode = other
+            false
+        },
+    }
+}
+
+priv fn on_client(mut s: TcpServer, fd: i32, readable: bool, writable: bool, dead: bool) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = s.conns.remove(fd) else {
+        return
+    }
+    if dead && !readable && !writable {
+        teardown_conn(mut s, fd, move c, rhage.ws_server.ws.CLOSE_GOING_AWAY, "")
+        return
+    }
+    let open = match c.mode {
+        .HttpWriting { .. } => {
+            if writable {
+                drive_http(mut s, fd, mut c)
+            } else {
+                !dead
+            }
+        },
+        .HttpReading => {
+            if readable {
+                match read_raw_fd(fd, mut c.inbox) {
+                    .Moved(_) => {
+                        c.last_activity_ns = std.perf.now_ns()
+                        drive_http(mut s, fd, mut c)
+                    },
+                    .Blocked => {
+                        if !c.inbox.is_empty() {
+                            drive_http(mut s, fd, mut c)
+                        } else {
+                            watch_token(mut s.poll, fd, c.token, std.sys.Interest.of(.Readable))
+                        }
+                    },
+                    _ => false,
+                }
+            } else if writable && !c.inbox.is_empty() {
+                drive_http(mut s, fd, mut c)
+            } else {
+                !dead
+            }
+        },
+        .WsOpen { .. } => {
+            let ok_after_write = if writable {
+                finish_ws_io(mut s.poll, fd, mut c, s.config.max_outbox_bytes)
+            } else {
+                true
+            }
+            let close_after = match c.mode {
+                .WsOpen { close_after: ca, .. } => ca,
+                _ => true,
+            }
+            let backpressured = s.config.max_outbox_bytes > 0 && c.outbox.len() > (s.config.max_outbox_bytes / 2)
+            if !ok_after_write {
+                false
+            } else if readable && !close_after && !backpressured {
+                let tmp = std.bytes.Bytes.with_capacity(4096)
+                match read_raw_fd(fd, mut tmp) {
+                    .Moved(_) => {
+                        c.last_activity_ns = std.perf.now_ns()
+                        drive_ws_input(mut s, fd, mut c, tmp)
+                    },
+                    .Blocked => finish_ws_io(mut s.poll, fd, mut c, s.config.max_outbox_bytes),
+                    _ => false,
+                }
+            } else if close_after && c.outbox.is_empty() {
+                false
+            } else {
+                !dead
+            }
+        },
+    }
+    if open {
+        s.conns.insert(fd, move c)
+    } else {
+        teardown_conn(mut s, fd, move c, rhage.ws_server.ws.CLOSE_GOING_AWAY, "")
+    }
+}
+
+priv fn reap_idle_http(mut s: TcpServer) needs { std.sys.Net, std.sys.Poll } {
+    let timeout = s.config.idle_timeout_ns
+    if timeout == 0 {
+        return
+    }
+    let now = std.perf.now_ns()
+    let stale_fds: Vec<i32> = []
+    s.conns.for_each { fd, c =>
+        let is_http = match c.mode {
+            .HttpReading | .HttpWriting { .. } => true,
+            .WsOpen { .. } => false,
+        }
+        if is_http && now >= c.last_activity_ns && (now - c.last_activity_ns) >= timeout {
+            stale_fds.push(fd)
+        }
+    }
+    for fd in stale_fds {
+        if s.conns.remove(fd) is .Some(c) {
+            teardown_conn(mut s, fd, move c, rhage.ws_server.ws.CLOSE_GOING_AWAY, "")
+        }
+    }
+}
+
+/// Polls once (waiting up to `timeout_ns`) and dispatches all ready listener and client events.
+pub fn TcpServer.step(mut s: TcpServer, timeout_ns: Option<u64>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let count = std.sys.Poll.wait(mut s.poll, mut ready, timeout_ns)?
+    for i in 0..ready.len() {
+        let ev = ready[i]
+        if ev.token.raw == LISTENER_TOKEN {
+            accept_all(mut s)
+        } else {
+            if s.token_to_fd.lookup(ev.token.raw) is .Some(fd) {
+                on_client(mut s, fd, ev.readable, ev.writable, ev.hangup || ev.error)
+            }
+        }
+    }
+    reap_idle_http(mut s)
+    count
+}
+
+priv fn enqueue_ws_send(mut s: TcpServer, fd: i32, is_text: bool, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = s.conns.remove(fd) else {
+        return false
+    }
+    let old_mode = std.mem.replace(mut c.mode, .HttpReading)
+    match move old_mode {
+        .WsOpen { ws, close_after, close_emitted } => {
+            let sent = if is_text {
+                let txt_res: Result<str, std.Malformed> = try {
+                    .Ok(std.text.from_utf8_slice(data)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match txt_res {
+                    .Err(_) => false,
+                    .Ok(txt) => try {
+                        ws.send_text(txt)?
+                        true
+                    } catch {
+                        rhage.ws_server.ws.WsError { .. } => false,
+                    },
+                }
+            } else {
+                try {
+                    ws.send_binary(data)?
+                    true
+                } catch {
+                    rhage.ws_server.ws.WsError { .. } => false,
+                }
+            }
+            drain_ws_outbox(mut c, mut ws)
+            c.mode = .WsOpen { ws: ws, close_after: close_after, close_emitted: close_emitted }
+            let ok = finish_ws_io(mut s.poll, fd, mut c, s.config.max_outbox_bytes)
+            if ok {
+                s.conns.insert(fd, move c)
+            } else {
+                teardown_conn(mut s, fd, move c, rhage.ws_server.ws.CLOSE_GOING_AWAY, "")
+            }
+            sent && ok
+        },
+        other => {
+            c.mode = other
+            s.conns.insert(fd, move c)
+            false
+        },
+    }
+}
+
+pub fn TcpServer.send_ws_text(mut s: TcpServer, fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    enqueue_ws_send(mut s, fd, true, text)
+}
+
+pub fn TcpServer.send_ws_binary(mut s: TcpServer, fd: i32, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    enqueue_ws_send(mut s, fd, false, data)
+}
+
+pub fn TcpServer.broadcast_ws_text(mut s: TcpServer, text: str) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let fds: Vec<i32> = []
+    for fd in s.conns.keys_view() {
+        fds.push(fd)
+    }
+    let sent: u64 = 0
+    for fd in fds {
+        if s.send_ws_text(fd, text) {
+            sent += 1
+        }
+    }
+    sent
+}
+
+pub fn TcpServer.broadcast_ws_binary(mut s: TcpServer, data: [u8]) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let fds: Vec<i32> = []
+    for fd in s.conns.keys_view() {
+        fds.push(fd)
+    }
+    let sent: u64 = 0
+    for fd in fds {
+        if s.send_ws_binary(fd, data) {
+            sent += 1
+        }
+    }
+    sent
+}
+
+pub fn TcpServer.client_count(s: TcpServer) -> u64 {
+    s.conns.len()
+}
+
+pub fn TcpServer.ws_client_count(s: TcpServer) -> u64 {
+    let count: u64 = 0
+    s.conns.for_each { _, c =>
+        if c.mode is .WsOpen { .. } {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn TcpServer.drain_events(mut s: TcpServer) -> Vec<WsClientEvent> {
+    std.mem.take(mut s.events)
+}
+
+/// Runs the blocking event loop until the poller returns an error.
+pub fn TcpServer.serve(mut s: TcpServer) -> std.sys.IoError needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = s.step(.None)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(err) => break err,
+            .None => continue,
+        }
+    }
+}
+
+/// Closes all open client sockets, the poller, and the listener socket.
+pub fn TcpServer.close(move s: TcpServer) needs { std.sys.Net, std.sys.Poll } {
+    let fds: Vec<i32> = []
+    for fd in s.conns.keys_view() {
+        fds.push(fd)
+    }
+    for fd in fds {
+        if s.conns.remove(fd) is .Some(c) {
+            let _ = s.token_to_fd.remove(c.token)
+        }
+        std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+        close_raw_fd(fd)
+    }
+    std.sys.Poll.deregister(mut s.poll, s.listener_fd) ?? ()
+    std.sys.Poll.close(mut s.poll) ?? ()
+    close_raw_fd(s.listener_fd)
+}

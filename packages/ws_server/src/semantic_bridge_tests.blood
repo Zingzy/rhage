@@ -1,0 +1,186 @@
+namespace rhage.ws_server.semantic_bridge
+
+test "parse_cdp_targets selects best page target and normalizes relative ws url" {
+    let raw = r#"[
+        {"id":"ext","type":"page","title":"Ext","url":"chrome-extension://abc/bg.html","webSocketDebuggerUrl":"ws://127.0.0.1:9223/devtools/page/ext"},
+        {"id":"sw","type":"service_worker","title":"SW","url":"https://example.com/sw.js","webSocketDebuggerUrl":"/devtools/page/sw"},
+        {"id":"page1","type":"page","title":"Blank","url":"about:blank","webSocketDebuggerUrl":"/devtools/page/page1"},
+        {"id":"page2","type":"page","title":"App","url":"https://example.com/app","webSocketDebuggerUrl":"/devtools/page/page2"}
+    ]"#
+    let targets = parse_cdp_targets(raw)?
+    assert targets.len() == 4
+    let chosen = select_best_target("https://127.0.0.1:9223", targets)
+    match chosen {
+        .Some(t) => {
+            assert t.id == "page2"
+            assert t.ws_debugger_url == "wss://127.0.0.1:9223/devtools/page/page2"
+        },
+        .None => assert false,
+    }
+    assert normalize_cdp_ws_url("http://127.0.0.1:9223", "ws://10.0.0.1:9999/dbg") == "ws://10.0.0.1:9999/dbg"
+}
+
+test "parse_cdp_envelope parses response error and event" {
+    let ok_resp = r#"{"id":7,"result":{"result":{"type":"object","value":{"innerW":1280}}}}"#
+    match parse_cdp_envelope(ok_resp)? {
+        .Response { id, result_json, error } => {
+            assert id == 7
+            assert error is .None
+            let eval_val = parse_cdp_eval_value(result_json)?
+            match eval_val {
+                .Some(v) => assert v.contains("\"innerW\":1280"),
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let err_resp = r#"{"id":9,"error":{"code":-32000,"message":"detached"}}"#
+    match parse_cdp_envelope(err_resp)? {
+        .Response { id, error, .. } => {
+            assert id == 9
+            match error {
+                .Some(e) => {
+                    assert e.code == -32000
+                    assert e.message == "detached"
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let ev = r#"{"method":"Inspector.detached","params":{"reason":"target_closed"}}"#
+    match parse_cdp_envelope(ev)? {
+        .Event { method, params_json } => {
+            assert method == "Inspector.detached"
+            assert params_json.contains("target_closed")
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_cdp_probe projects dpr chrome offsets clamps and encodes delta" {
+    let probe_json = r#"{
+        "screenX": 10,
+        "screenY": 20,
+        "outerW": 820,
+        "outerH": 680,
+        "innerW": 800,
+        "innerH": 600,
+        "dpr": 2.0,
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "scroll": {"x0": 0, "y0": 50, "x1": 800, "y1": 600, "scrollTop": 120.4, "maxScrollTop": 1000.0, "bgRgb": [16, 32, 48]},
+        "caret": {"x": 100, "y": 150, "h": 18, "fontSize": 14, "fontFamily": "Inter, \"sans\"", "fgRgb": [0,0,0], "bgRgb": [255,255,255], "isPassword": false, "boxX0": 80, "boxY0": 140, "boxX1": 300, "boxY1": 180},
+        "videos": [
+            {"x0": 0, "y0": 0, "x1": 4, "y1": 4, "playing": true, "vw": 10, "vh": 10},
+            {"x0": 10, "y0": 10, "x1": 210, "y1": 110, "playing": true, "vw": 1920, "vh": 1080}
+        ]
+    }"#
+    let probe = parse_cdp_probe(probe_json)?
+    let st = SemanticBridgeState.new(1920, 1080)
+    let first = st.apply_probe(probe)
+    match first {
+        .Some(json) => {
+            assert st.seq == 1
+            assert st.has_viewport
+            assert st.vp_x0 == 40
+            assert st.vp_y0 == 200
+            assert st.vp_x1 == 1640
+            assert st.vp_y1 == 1080
+            assert json.contains("\"t\":\"semantic\"")
+            assert json.contains("\"seq\":1")
+            assert json.contains("\"smoothWheel\":true")
+            assert json.contains("\"canScrollUp\":true")
+            assert json.contains("\"canScrollDown\":true")
+            assert json.contains("\"bgRgb\":[16,32,48]")
+            assert json.contains("\"vw\":1920")
+            assert json.contains("\\\"sans\\\"")
+        },
+        .None => assert false,
+    }
+
+    // Identical probe with < 1px scroll jitter deduplicates.
+    let probe2 = parse_cdp_probe(probe_json)?
+    let second = st.apply_probe(probe2)
+    assert second is .None
+    assert st.seq == 1
+
+    // Smooth wheel transforms screen pixels into clamped CSS pixels inside viewport.
+    let w_ok = st.plan_smooth_wheel(240.0, 400.0, 12.0, 9999.0)
+    match w_ok {
+        .Some(w) => {
+            assert w.vx == 100.0
+            assert w.vy == 100.0
+            assert w.dx == 12.0
+            assert w.dy == MAX_SMOOTH_WHEEL_DELTA_PX
+            let cmd = encode_cdp_mouse_wheel(42, w)
+            assert cmd.contains("\"id\":42")
+            assert cmd.contains("\"method\":\"Input.dispatchMouseEvent\"")
+            assert cmd.contains("\"type\":\"mouseWheel\"")
+        },
+        .None => assert false,
+    }
+
+    // Outside viewport falls back.
+    assert st.plan_smooth_wheel(10.0, 10.0, 0.0, 50.0) is .None
+    assert st.smooth_wheels_dispatched == 1
+    assert st.smooth_wheel_fallbacks == 1
+
+    // Marking inactive emits one inactive delta and clears viewport.
+    match st.mark_inactive() {
+        .Some(json) => {
+            assert json.contains("\"active\":false")
+            assert json.contains("\"seq\":2")
+            assert !st.has_viewport
+        },
+        .None => assert false,
+    }
+    assert st.mark_inactive() is .None
+}
+
+test "project_probe clamps huge finite css floats without i64 overflow" {
+    let huge = CdpProbeResult {
+        screen_x: 1e30,
+        screen_y: -1e30,
+        outer_w: 1e50,
+        outer_h: 1e50,
+        inner_w: 1e40,
+        inner_h: 1e40,
+        dpr: 4.0,
+        visibility_state: "visible",
+        has_focus: true,
+        scroll: .Some(CdpProbeScroll {
+            x0: -1e25,
+            y0: -1e25,
+            x1: 1e25,
+            y1: 1e25,
+            scroll_top: 1e30,
+            max_scroll_top: 1e30,
+            scroll_left: 0.0,
+            max_scroll_left: 0.0,
+            bg_rgb: Rgb { r: 0, g: 0, b: 0 },
+        }),
+        caret: .Some(CdpProbeCaret {
+            x: 1e25,
+            y: 1e25,
+            h: 20.0,
+            font_size: 1e20,
+            font_family: "mono",
+            fg_rgb: Rgb { r: 0, g: 0, b: 0 },
+            bg_rgb: Rgb { r: 255, g: 255, b: 255 },
+            is_password: false,
+            box_x0: -1e25,
+            box_y0: -1e25,
+            box_x1: 1e25,
+            box_y1: 1e25,
+        }),
+        videos: [CdpProbeVideo { x0: -1e25, y0: -1e25, x1: 1e25, y1: 1e25, playing: true, vw: 1920, vh: 1080 }],
+    }
+    let msg = project_probe(huge, 1920, 1080)
+    assert msg.vp_x0 >= 0 && msg.vp_x0 <= 1920
+    assert msg.vp_y0 >= 0 && msg.vp_y0 <= 1080
+    assert msg.vp_x1 >= msg.vp_x0 && msg.vp_x1 <= 1920
+    assert msg.vp_y1 >= msg.vp_y0 && msg.vp_y1 <= 1080
+}

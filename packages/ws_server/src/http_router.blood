@@ -1,0 +1,622 @@
+/// HTTP/1.1 parser, response encoder, CORS preflight, and route dispatch.
+namespace rhage.ws_server.http_router
+
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 16_384
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 1_052_672
+pub const DEFAULT_MAX_CLIPBOARD_BYTES: u64 = 1_048_576
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub version: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+pub enum ParseRequest {
+    NeedMore
+    Complete { req: HttpRequest, consumed: u64 }
+    BadRequest { reason: str }
+    NotImplemented { reason: str }
+    HeaderTooLarge
+    PayloadTooLarge
+}
+
+pub struct ServerState {
+    pub stats_json: str
+    pub clipboard_text: str
+    pub last_frame_seq: u64
+    pub wt_enabled: bool
+    pub wt_port: u16
+    pub wt_cert_hash: str
+    pub wt_info_json: str
+    pub is_tls: bool
+    pub max_clipboard_bytes: u64 = DEFAULT_MAX_CLIPBOARD_BYTES
+}
+
+pub enum RouteOutcome {
+    Respond(HttpResponse)
+    UpgradeWs { req: HttpRequest, set_cookies: Vec<str> }
+}
+
+pub fn ServerState.new() -> ServerState {
+    ServerState {
+        stats_json: "{\"ok\":true,\"clients\":0}",
+        clipboard_text: "",
+        last_frame_seq: 0,
+        wt_enabled: false,
+        wt_port: 0,
+        wt_cert_hash: "",
+        wt_info_json: "",
+        is_tls: false,
+        max_clipboard_bytes: DEFAULT_MAX_CLIPBOARD_BYTES,
+    }
+}
+
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> {
+    for h in r.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn HttpRequest.header_pairs(r: HttpRequest) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in r.headers {
+        out.push((h.name.clone(), h.value.clone()))
+    }
+    out
+}
+
+pub fn HttpRequest.wants_close(r: HttpRequest) -> bool {
+    let saw_close = false
+    let saw_keep_alive = false
+    for h in r.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "Connection") {
+            continue
+        }
+        let parts = h.value.split(",")
+        for part in parts {
+            let tok = part.trim()
+            if std.text.eq_ignore_ascii_case(tok, "close") {
+                saw_close = true
+            } else if std.text.eq_ignore_ascii_case(tok, "keep-alive") {
+                saw_keep_alive = true
+            }
+        }
+    }
+    if saw_close {
+        true
+    } else if r.version == "HTTP/1.0" {
+        !saw_keep_alive
+    } else {
+        false
+    }
+}
+
+pub fn HttpResponse.new(status: u16, reason: str, content_type: str, body: Vec<u8>) -> HttpResponse {
+    let headers: Vec<HttpHeader> = []
+    if !content_type.is_empty() {
+        headers.push(HttpHeader { name: "Content-Type", value: content_type.clone() })
+    }
+    HttpResponse { status: status, reason: reason.clone(), headers: headers, body: body.clone() }
+}
+
+pub fn HttpResponse.set_header(mut r: HttpResponse, name: str, value: str) {
+    for h in mut r.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            h.value = value.clone()
+            return
+        }
+    }
+    r.headers.push(HttpHeader { name: name.clone(), value: value.clone() })
+}
+
+pub fn HttpResponse.add_header(mut r: HttpResponse, name: str, value: str) {
+    r.headers.push(HttpHeader { name: name.clone(), value: value.clone() })
+}
+
+pub fn HttpResponse.add_cookies(mut r: HttpResponse, cookies: [str]) {
+    for c in cookies {
+        r.add_header("Set-Cookie", c)
+    }
+}
+
+pub fn HttpResponse.json(status: u16, reason: str, body_json: str) -> HttpResponse {
+    let r = HttpResponse.new(status, reason, "application/json", std.bytes.of_str(body_json))
+    r.set_header("Cache-Control", "no-store")
+    r
+}
+
+pub fn HttpResponse.text(status: u16, reason: str, body_text: str) -> HttpResponse {
+    HttpResponse.new(status, reason, "text/plain; charset=utf-8", std.bytes.of_str(body_text))
+}
+
+pub fn HttpResponse.bytes(status: u16, reason: str, content_type: str, body: Vec<u8>) -> HttpResponse {
+    HttpResponse.new(status, reason, content_type, body)
+}
+
+pub fn HttpResponse.no_content() -> HttpResponse {
+    HttpResponse { status: 204, reason: "No Content", headers: [], body: [] }
+}
+
+pub fn HttpResponse.unauthorized() -> HttpResponse {
+    let r = HttpResponse.json(401, "Unauthorized", "{\"error\":\"unauthorized\"}\n")
+    r.set_header("WWW-Authenticate", "Bearer realm=\"rhage\"")
+    r.set_header("Access-Control-Allow-Origin", "*")
+    r
+}
+
+pub fn HttpResponse.forbidden() -> HttpResponse {
+    let r = HttpResponse.json(403, "Forbidden", "{\"error\":\"forbidden\"}\n")
+    r.set_header("Access-Control-Allow-Origin", "*")
+    r
+}
+
+pub fn HttpResponse.not_found() -> HttpResponse {
+    let r = HttpResponse.json(404, "Not Found", "{\"error\":\"not_found\"}\n")
+    r.set_header("Access-Control-Allow-Origin", "*")
+    r
+}
+
+pub fn HttpResponse.bad_request(reason: str) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(64 + reason.len())
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, reason)
+    out.push_str("}\n")
+    HttpResponse.json(400, "Bad Request", std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn HttpResponse.method_not_allowed(allow: str) -> HttpResponse {
+    let r = HttpResponse.json(405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}\n")
+    r.set_header("Allow", allow)
+    r
+}
+
+@derive(Copy, Eq, Show)
+pub struct EncodeOptions {
+    pub head_only: bool = false
+    pub close_conn: bool = false
+}
+
+/// Encodes an HTTP/1.1 response into `out`. When `opts.head_only` is true, sends `Content-Length` without body.
+pub fn HttpResponse.encode_into(r: HttpResponse, opts: EncodeOptions, mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(r.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(r.reason)
+    out.push_str("\r\n")
+    let has_len = false
+    let has_conn = false
+    for h in r.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Content-Length") {
+            has_len = true
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "Connection") {
+            has_conn = true
+        }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if !has_len && r.status != 204 && r.status != 304 {
+        out.push_str("Content-Length: ")
+        out.push_u64(r.body.len())
+        out.push_str("\r\n")
+    }
+    if !has_conn {
+        out.push_str(if opts.close_conn { "Connection: close\r\n" } else { "Connection: keep-alive\r\n" })
+    }
+    out.push_str("\r\n")
+    if !opts.head_only && r.status != 204 && r.status != 304 {
+        out.push_bytes(r.body)
+    }
+}
+
+priv fn add_cors_headers(mut r: HttpResponse, methods: str) {
+    r.set_header("Access-Control-Allow-Origin", "*")
+    r.set_header("Access-Control-Allow-Methods", methods)
+    r.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+}
+
+priv fn is_http_token_byte(b: u8) -> bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+        return true
+    }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.is_empty() {
+        return false
+    }
+    for i in 0..raw.len() {
+        if !is_http_token_byte(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_bare_ctl_in_line(line: str) -> bool {
+    let raw: [u8] = line
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 13 || b == 10 || b == 0 || b == 127 || (b < 32 && b != 9) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.is_empty() {
+        return false
+    }
+    for i in 0..raw.len() {
+        if raw[i] < 48 || raw[i] > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_content_length(headers: [HttpHeader]) -> Result<u64, str> {
+    let seen = false
+    let total: u64 = 0
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Content-Length") {
+            if seen {
+                return .Err("duplicate Content-Length")
+            }
+            let trimmed = h.value.trim()
+            if trimmed.is_empty() || !is_all_ascii_digits(trimmed) {
+                return .Err("invalid Content-Length")
+            }
+            let n: Result<u64, str> = try {
+                .Ok(std.num.parse_u64(trimmed)?)
+            } catch {
+                std.Malformed { at: _ } => .Err("invalid Content-Length"),
+                std.Overflow {} => .Err("Content-Length overflow"),
+            }
+            match n {
+                .Ok(v) => {
+                    seen = true
+                    total = v
+                },
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Ok(total)
+}
+
+priv fn split_target(target: str) -> (str, str) {
+    let pair = try {
+        let p = target.split_once("?")?
+        (p.before, p.after)
+    } catch {
+        std.NotFound {} => (target.clone(), ""),
+    }
+    pair
+}
+
+/// Parses one HTTP/1.1 request from the prefix of `buf`.
+pub fn parse_http_request(buf: [u8], max_header_bytes: u64, max_body_bytes: u64) -> ParseRequest {
+    let header_end = std.bytes.find(buf, 0, buf.len(), b"\r\n\r\n")
+    if header_end == buf.len() {
+        if buf.len() > max_header_bytes {
+            return .HeaderTooLarge
+        }
+        return .NeedMore
+    }
+    if header_end > max_header_bytes {
+        return .HeaderTooLarge
+    }
+    let head_str = try {
+        std.text.from_utf8_slice(buf[0..header_end])?
+    } catch {
+        std.Malformed { at: _ } => return .BadRequest { reason: "invalid header encoding" },
+    }
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        return .BadRequest { reason: "empty request" }
+    }
+    let req_line = lines[0]
+    if has_bare_ctl_in_line(req_line) {
+        return .BadRequest { reason: "invalid control character in request line" }
+    }
+    let parts = req_line.split(" ")
+    if parts.len() != 3 {
+        return .BadRequest { reason: "malformed request line" }
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    if method.is_empty() || !is_valid_header_name(method) || target.is_empty() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return .BadRequest { reason: "unsupported request line" }
+    }
+    let headers: Vec<HttpHeader> = []
+    let has_transfer_encoding = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if has_bare_ctl_in_line(line) {
+            return .BadRequest { reason: "invalid control character in header line" }
+        }
+        let kv = try {
+            line.split_once(":")?
+        } catch {
+            std.NotFound {} => return .BadRequest { reason: "malformed header line" },
+        }
+        let hname = kv.before
+        if !is_valid_header_name(hname) {
+            return .BadRequest { reason: "invalid header name" }
+        }
+        if std.text.eq_ignore_ascii_case(hname, "Transfer-Encoding") {
+            has_transfer_encoding = true
+        }
+        headers.push(HttpHeader { name: hname, value: kv.after.trim() })
+    }
+    if has_transfer_encoding {
+        return .NotImplemented { reason: "Transfer-Encoding is not supported" }
+    }
+    let content_len = match parse_content_length(headers) {
+        .Ok(n) => n,
+        .Err(reason) => return .BadRequest { reason: reason },
+    }
+    if content_len > max_body_bytes {
+        return .PayloadTooLarge
+    }
+    let body_start = header_end + 4
+    let needed = body_start + content_len
+    if buf.len() < needed {
+        return .NeedMore
+    }
+    let body = buf[body_start..needed].to_vec()
+    let (path, query) = split_target(target)
+    .Complete {
+        req: HttpRequest {
+            method: method,
+            target: target,
+            path: path,
+            query: query,
+            version: version,
+            headers: headers,
+            body: body,
+        },
+        consumed: needed,
+    }
+}
+
+priv fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let sub: view str = s[0..cut]
+    sub.to_owned()
+}
+
+priv fn extract_clipboard_payload(body: [u8]) -> str {
+    let parsed: Option<str> = try {
+        let cur = std.json.Cursor.new(body)
+        if cur.opt_str("text")? is .Some(t) {
+            .Some(t)
+        } else if cur.opt_str("clip")? is .Some(c) {
+            .Some(c)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(text) => text,
+        .None => std.text.from_utf8_lossy(body),
+    }
+}
+
+priv fn handle_clipboard(req: HttpRequest, mut state: ServerState) -> HttpResponse {
+    if req.method == "GET" || req.method == "HEAD" {
+        let out = std.bytes.Bytes.with_capacity(32 + state.clipboard_text.len())
+        out.push_str("{\"text\":")
+        std.json.push_str(mut out, state.clipboard_text)
+        out.push_str("}\n")
+        let r = HttpResponse.json(200, "OK", std.bytes.Bytes.into_str_lossy(move out))
+        add_cors_headers(mut r, "GET, POST, PUT, OPTIONS")
+        return r
+    }
+    if req.method == "POST" || req.method == "PUT" {
+        let raw = extract_clipboard_payload(req.body)
+        let text = truncate_utf8_bytes(raw, state.max_clipboard_bytes)
+        let nbytes = text.len()
+        state.clipboard_text = text
+        let out = std.bytes.Bytes.with_capacity(48)
+        out.push_str("{\"ok\":true,\"bytes\":")
+        out.push_u64(nbytes)
+        out.push_str("}\n")
+        let r = HttpResponse.json(200, "OK", std.bytes.Bytes.into_str_lossy(move out))
+        add_cors_headers(mut r, "GET, POST, PUT, OPTIONS")
+        return r
+    }
+    HttpResponse.method_not_allowed("GET, POST, PUT, OPTIONS")
+}
+
+priv fn handle_wt_info(state: ServerState) -> HttpResponse {
+    let body = if state.wt_enabled && !state.wt_info_json.is_empty() {
+        state.wt_info_json.clone()
+    } else if state.wt_enabled {
+        let out = std.bytes.Bytes.with_capacity(128 + state.wt_cert_hash.len() * 2)
+        out.push_str("{\"ok\":true,\"enabled\":true,\"port\":")
+        out.push_u64(state.wt_port.to_u64())
+        out.push_str(",\"hash\":")
+        std.json.push_str(mut out, state.wt_cert_hash)
+        out.push_str(",\"certHash\":")
+        std.json.push_str(mut out, state.wt_cert_hash)
+        out.push_str(",\"algorithm\":\"sha-256\"}\n")
+        std.bytes.Bytes.into_str_lossy(move out)
+    } else {
+        "{\"ok\":false,\"disabled\":true,\"enabled\":false}\n"
+    }
+    let r = HttpResponse.json(200, "OK", body)
+    add_cors_headers(mut r, "GET, POST, OPTIONS")
+    r
+}
+
+priv fn handle_wt_punch(req: HttpRequest, state: ServerState) -> HttpResponse {
+    if req.method != "POST" {
+        return HttpResponse.method_not_allowed("POST, OPTIONS")
+    }
+    if !state.wt_enabled {
+        let r = HttpResponse.json(503, "Service Unavailable", "{\"ok\":false,\"error\":\"webtransport_disabled\"}\n")
+        add_cors_headers(mut r, "POST, OPTIONS")
+        return r
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"ok\":true,\"port\":")
+    out.push_u64(state.wt_port.to_u64())
+    out.push_str("}\n")
+    let r = HttpResponse.json(200, "OK", std.bytes.Bytes.into_str_lossy(move out))
+    add_cors_headers(mut r, "POST, OPTIONS")
+    r
+}
+
+priv fn handle_wait(req: HttpRequest, state: ServerState) -> HttpResponse {
+    let since: u64 = match rhage.ws_server.auth.extract_query_param(req.query, "since") {
+        .Some(raw) => try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 },
+        .None => 0,
+    }
+    let changed = state.last_frame_seq > since
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"ok\":true,\"seq\":")
+    out.push_u64(state.last_frame_seq)
+    out.push_str(",\"changed\":")
+    out.push_str(if changed { "true" } else { "false" })
+    out.push_str("}\n")
+    let r = HttpResponse.json(200, "OK", std.bytes.Bytes.into_str_lossy(move out))
+    add_cors_headers(mut r, "GET, OPTIONS")
+    r
+}
+
+priv fn serve_embedded_asset(path: str, is_public: bool) -> Option<HttpResponse> {
+    let .Some(info) = rhage.ws_server.assets.asset_info(path) else {
+        return .None
+    }
+    let .Some(body) = rhage.ws_server.assets.asset_bytes(path) else {
+        return .None
+    }
+    let r = HttpResponse.bytes(200, "OK", info.content_type, body)
+    if is_public {
+        r.set_header("Access-Control-Allow-Origin", "*")
+        r.set_header("Cache-Control", "public, max-age=300")
+    } else {
+        r.set_header("Cache-Control", "no-store")
+    }
+    .Some(r)
+}
+
+/// Applies auth, CORS preflight, and dispatches every Rhage/Pulse HTTP and `/ws` route.
+pub fn route_request(req: HttpRequest, auth: rhage.ws_server.auth.TokenAuth, mut state: ServerState) -> RouteOutcome {
+    let path = req.path
+    let method = req.method
+    let is_get_or_head = method == "GET" || method == "HEAD"
+
+    if method == "OPTIONS" {
+        let r = HttpResponse.no_content()
+        add_cors_headers(mut r, "GET, POST, PUT, OPTIONS")
+        return .Respond(r)
+    }
+
+    if path == "/health" {
+        let r = HttpResponse.json(200, "OK", "{\"ok\":true,\"status\":\"ok\",\"engine\":\"rhage\"}\n")
+        add_cors_headers(mut r, "GET, OPTIONS")
+        return .Respond(r)
+    }
+    if path == "/healthz" {
+        let r = HttpResponse.text(200, "OK", "ok\n")
+        add_cors_headers(mut r, "GET, OPTIONS")
+        return .Respond(r)
+    }
+
+    if is_get_or_head && rhage.ws_server.auth.is_public_asset_path(path) {
+        match serve_embedded_asset(path, true) {
+            .Some(r) => return .Respond(r),
+            .None => return .Respond(HttpResponse.not_found()),
+        }
+    }
+
+    let hdr_pairs = req.header_pairs()
+    let auth_res = auth.authenticate(req.query, hdr_pairs)
+    if !auth_res.ok {
+        return .Respond(HttpResponse.unauthorized())
+    }
+    let is_ws = path == "/ws"
+    let is_mutating_cookie_route = (method == "POST" || method == "PUT")
+        && (path == "/clipboard" || path == "/api/clipboard" || path == "/wt-punch")
+    if auth_res.from_cookie && (is_ws || is_mutating_cookie_route) {
+        let host = req.header("Host") ?? ""
+        for h in req.headers {
+            if std.text.eq_ignore_ascii_case(h.name, "Origin") {
+                if !rhage.ws_server.auth.is_same_origin(h.value, host) {
+                    return .Respond(HttpResponse.forbidden())
+                }
+            }
+        }
+    }
+    let set_cookies = if auth_res.from_query {
+        auth.format_session_cookies(state.is_tls, hdr_pairs)
+    } else {
+        []
+    }
+
+    if is_ws {
+        return .UpgradeWs { req: req.clone(), set_cookies: set_cookies }
+    }
+
+    let resp: HttpResponse = match path {
+        "/stats" | "/api/stats" => {
+            let r = HttpResponse.json(200, "OK", state.stats_json)
+            add_cors_headers(mut r, "GET, OPTIONS")
+            r
+        },
+        "/wait" | "/api/wait" => handle_wait(req, state),
+        "/clipboard" | "/api/clipboard" => handle_clipboard(req, mut state),
+        "/wt-cert-hash" | "/wt-info" => handle_wt_info(state),
+        "/wt-punch" => handle_wt_punch(req, state),
+        _ => {
+            if is_get_or_head {
+                match serve_embedded_asset(path, false) {
+                    .Some(r) => r,
+                    .None => HttpResponse.not_found(),
+                }
+            } else {
+                HttpResponse.not_found()
+            }
+        },
+    }
+    resp.add_cookies(set_cookies)
+    .Respond(resp)
+}

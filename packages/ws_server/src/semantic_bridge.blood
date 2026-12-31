@@ -1,0 +1,974 @@
+/// CDP JSON-RPC parsing, target selection, viewport projection, and semantic delta encoding.
+namespace rhage.ws_server.semantic_bridge
+
+pub const DEFAULT_CDP_BASE_URL: str = "http://127.0.0.1:9223"
+pub const MAX_SEMANTIC_VIDEOS: u64 = 8
+pub const MAX_SMOOTH_WHEEL_DELTA_PX: f64 = 4000.0
+pub const MAX_SEMANTIC_FONT_FAMILY_LEN: u64 = 96
+
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+@derive(Eq, Show)
+pub struct SemanticScroll {
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+    pub scroll_top: f64
+    pub max_scroll_top: f64
+    pub scroll_left: f64
+    pub max_scroll_left: f64
+    pub bg_rgb: Rgb
+    pub y_off: i64
+    pub can_scroll_up: bool
+    pub can_scroll_down: bool
+}
+
+@derive(Eq, Show)
+pub struct SemanticCaret {
+    pub x: i64
+    pub y: i64
+    pub h: i64
+    pub font_size: f64
+    pub font_family: str
+    pub fg_rgb: Rgb
+    pub bg_rgb: Rgb
+    pub is_password: bool
+    pub box_x0: i64
+    pub box_y0: i64
+    pub box_x1: i64
+    pub box_y1: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SemanticVideo {
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+    pub playing: bool
+    pub vw: i64
+    pub vh: i64
+}
+
+pub struct SemanticMessage {
+    pub msg_type: str
+    pub seq: u64
+    pub active: bool
+    pub smooth_wheel: bool
+    pub dpr: f64
+    pub vp_x0: i64
+    pub vp_y0: i64
+    pub vp_x1: i64
+    pub vp_y1: i64
+    pub scroll: Option<SemanticScroll>
+    pub caret: Option<SemanticCaret>
+    pub videos: Vec<SemanticVideo>
+}
+
+pub struct CdpTarget {
+    pub id: str
+    pub target_type: str
+    pub title: str
+    pub url: str
+    pub ws_debugger_url: str
+}
+
+@derive(Eq, Show)
+pub struct CdpError {
+    pub code: i64
+    pub message: str
+}
+
+pub enum CdpMessage {
+    Response { id: i64, result_json: str, error: Option<CdpError> }
+    Event { method: str, params_json: str }
+}
+
+pub struct CdpProbeScroll {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub scroll_top: f64
+    pub max_scroll_top: f64
+    pub scroll_left: f64
+    pub max_scroll_left: f64
+    pub bg_rgb: Rgb
+}
+
+pub struct CdpProbeCaret {
+    pub x: f64
+    pub y: f64
+    pub h: f64
+    pub font_size: f64
+    pub font_family: str
+    pub fg_rgb: Rgb
+    pub bg_rgb: Rgb
+    pub is_password: bool
+    pub box_x0: f64
+    pub box_y0: f64
+    pub box_x1: f64
+    pub box_y1: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CdpProbeVideo {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub playing: bool
+    pub vw: i64
+    pub vh: i64
+}
+
+pub struct CdpProbeResult {
+    pub screen_x: f64
+    pub screen_y: f64
+    pub outer_w: f64
+    pub outer_h: f64
+    pub inner_w: f64
+    pub inner_h: f64
+    pub dpr: f64
+    pub visibility_state: str
+    pub has_focus: bool
+    pub scroll: Option<CdpProbeScroll>
+    pub caret: Option<CdpProbeCaret>
+    pub videos: Vec<CdpProbeVideo>
+}
+
+@derive(Copy, Eq, Show)
+pub struct WheelDispatch {
+    pub vx: f64
+    pub vy: f64
+    pub dx: f64
+    pub dy: f64
+}
+
+pub struct SemanticBridgeState {
+    pub screen_w: i64
+    pub screen_h: i64
+    pub seq: u64
+    pub last_msg: Option<SemanticMessage>
+    pub last_json: str
+    pub last_dpr: f64
+    pub vp_x0: i64
+    pub vp_y0: i64
+    pub vp_x1: i64
+    pub vp_y1: i64
+    pub has_viewport: bool
+    pub ptr_screen_x: f64
+    pub ptr_screen_y: f64
+    pub has_pointer: bool
+    pub smooth_wheels_dispatched: u64
+    pub smooth_wheel_fallbacks: u64
+    pub semantic_broadcasts: u64
+}
+
+priv fn sanitize_finite(v: f64, fallback: f64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+        fallback
+    } else {
+        clamp_f64(v, -1_000_000.0, 1_000_000.0)
+    }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn round_to_i64(v: f64) -> i64 {
+    let safe = if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+        0.0
+    } else {
+        clamp_f64(v, -10_000_000.0, 10_000_000.0)
+    }
+    std.f64.round(safe).to_i64()
+}
+
+priv fn round_tenth(v: f64) -> f64 {
+    std.f64.round(v * 10.0) / 10.0
+}
+
+priv fn round_hundredth(v: f64) -> f64 {
+    std.f64.round(v * 100.0) / 100.0
+}
+
+priv fn trim_utf8(raw: str, max_bytes: u64) -> str {
+    let s = raw.trim()
+    if s.len() <= max_bytes {
+        return s
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let sub: view str = s[0..cut]
+    sub.to_owned()
+}
+
+priv fn cursor_rgb(c: std.json.Cursor, key: str, fallback: Rgb) -> Rgb fails { std.json.Bad } {
+    let .Some(arr) = c.opt_field(key)? else {
+        return fallback
+    }
+    let cur = arr
+    let vals: [u8; 3] = [fallback.r, fallback.g, fallback.b]
+    let _: () = loop (idx: u64 = 0) {
+        if idx >= 3 {
+            break
+        }
+        let next = cur.next_elem()?
+        match next {
+            .None => break,
+            .Some(el) => {
+                let n = clamp_i64(el.as_i64()?, 0, 255)
+                vals[idx] = n.to_u8()
+                continue(idx + 1)
+            },
+        }
+    }
+    Rgb { r: vals[0], g: vals[1], b: vals[2] }
+}
+
+/// Parses the `/json` target list response from a Chromium CDP HTTP endpoint.
+pub fn parse_cdp_targets(json_bytes: [u8]) -> Vec<CdpTarget> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(json_bytes)
+    let out: Vec<CdpTarget> = []
+    loop {
+        let next = cur.next_elem()?
+        match next {
+            .None => break,
+            .Some(el) => {
+                let t = CdpTarget {
+                    id: el.str_or("id", "")?,
+                    target_type: el.str_or("type", "")?,
+                    title: el.str_or("title", "")?,
+                    url: el.str_or("url", "")?,
+                    ws_debugger_url: el.str_or("webSocketDebuggerUrl", "")?,
+                }
+                out.push(move t)
+                continue
+            },
+        }
+    }
+    out
+}
+
+/// Resolves a relative CDP WebSocket debugger URL against the HTTP `base_url`.
+pub fn normalize_cdp_ws_url(base_url: str, raw_ws: str) -> str {
+    let parsed_ws: Option<std.url.Url> = try {
+        .Some(std.url.parse(raw_ws)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    if parsed_ws is .Some(u) {
+        if !u.host.is_empty() {
+            return raw_ws.clone()
+        }
+    }
+    let parsed_base: Option<std.url.Url> = try {
+        .Some(std.url.parse(base_url)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    let .Some(b) = parsed_base else {
+        return raw_ws.clone()
+    }
+    let scheme = if b.scheme == "https" { "wss" } else { "ws" }
+    let authority = match b.port {
+        .Some(p) => "${b.host}:$p",
+        .None => b.host.clone(),
+    }
+    let path = if raw_ws.starts_with("/") { raw_ws.clone() } else { "/$raw_ws" }
+    "$scheme://$authority$path"
+}
+
+/// Selects the highest-priority eligible `page` target and normalizes its WS URL.
+pub fn select_best_target(base_url: str, targets: [CdpTarget]) -> Option<CdpTarget> {
+    let best_idx: Option<u64> = .None
+    let best_score: i64 = -1
+    for i in 0..targets.len() {
+        let t = targets[i]
+        if t.target_type != "page" || t.ws_debugger_url.trim().is_empty() {
+            continue
+        }
+        let lower = std.text.ascii_lower_str(t.url)
+        if lower.starts_with("devtools://") || lower.starts_with("chrome-extension://") {
+            continue
+        }
+        let penalty: i64 = if i > 50 { 50 } else { i.to_i64() }
+        let base_score: i64 = 100 - penalty
+        let bonus: i64 = if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://") {
+            50
+        } else {
+            0
+        }
+        let score = base_score + bonus
+        if score > best_score {
+            best_score = score
+            best_idx = .Some(i)
+        }
+    }
+    let .Some(idx) = best_idx else {
+        return .None
+    }
+    let chosen = targets[idx]
+    .Some(CdpTarget {
+        id: chosen.id.clone(),
+        target_type: chosen.target_type.clone(),
+        title: chosen.title.clone(),
+        url: chosen.url.clone(),
+        ws_debugger_url: normalize_cdp_ws_url(base_url, chosen.ws_debugger_url),
+    })
+}
+
+/// Parses a CDP JSON-RPC envelope into either a response or an asynchronous event.
+pub fn parse_cdp_envelope(json_bytes: [u8]) -> CdpMessage fails { std.json.Bad } {
+    let doc = std.json.decode_value_bytes(json_bytes, 32)?
+    let cur = std.json.Cursor.new(json_bytes)
+    let id = cur.i64_or("id", 0)?
+    if id > 0 {
+        let err_opt: Option<CdpError> = if cur.opt_field("error")? is .Some(err_cur) {
+            .Some(CdpError {
+                code: err_cur.i64_or("code", 0)?,
+                message: err_cur.str_or("message", "")?,
+            })
+        } else {
+            .None
+        }
+        let result_json = match doc.get_view("result") {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        }
+        .Response { id: id, result_json: result_json, error: err_opt }
+    } else {
+        let method = cur.str_or("method", "")?
+        let params_json = match doc.get_view("params") {
+            .Some(v) => std.json.encode(v),
+            .None => "{}",
+        }
+        .Event { method: method, params_json: params_json }
+    }
+}
+
+/// Extracts `result.value` JSON from a `Runtime.evaluate` response (`.None` on exception/null).
+pub fn parse_cdp_eval_value(result_json: [u8]) -> Option<str> fails { std.json.Bad } {
+    let doc = std.json.decode_value_bytes(result_json, 32)?
+    if doc.get_view("exceptionDetails") is .Some(_) {
+        return .None
+    }
+    let .Some(outer) = doc.get_view("result") else {
+        return .None
+    }
+    let .Some(val) = outer.get_view("value") else {
+        return .None
+    }
+    if val is .Null {} {
+        return .None
+    }
+    .Some(std.json.encode(val))
+}
+
+/// Parses the JSON object returned by `build_semantic_probe_js`.
+pub fn parse_cdp_probe(value_json: [u8]) -> CdpProbeResult fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(value_json)
+    let scroll: Option<CdpProbeScroll> = if cur.opt_field("scroll")? is .Some(sc) {
+        if sc.kind()? is .Null {
+            .None
+        } else {
+            .Some(CdpProbeScroll {
+                x0: sc.f64_or("x0", 0.0)?,
+                y0: sc.f64_or("y0", 0.0)?,
+                x1: sc.f64_or("x1", 0.0)?,
+                y1: sc.f64_or("y1", 0.0)?,
+                scroll_top: sc.f64_or("scrollTop", 0.0)?,
+                max_scroll_top: sc.f64_or("maxScrollTop", 0.0)?,
+                scroll_left: sc.f64_or("scrollLeft", 0.0)?,
+                max_scroll_left: sc.f64_or("maxScrollLeft", 0.0)?,
+                bg_rgb: cursor_rgb(sc, "bgRgb", Rgb { r: 255, g: 255, b: 255 })?,
+            })
+        }
+    } else {
+        .None
+    }
+    let caret: Option<CdpProbeCaret> = if cur.opt_field("caret")? is .Some(ct) {
+        if ct.kind()? is .Null {
+            .None
+        } else {
+            .Some(CdpProbeCaret {
+                x: ct.f64_or("x", 0.0)?,
+                y: ct.f64_or("y", 0.0)?,
+                h: ct.f64_or("h", 0.0)?,
+                font_size: ct.f64_or("fontSize", 14.0)?,
+                font_family: ct.str_or("fontFamily", "")?,
+                fg_rgb: cursor_rgb(ct, "fgRgb", Rgb { r: 0, g: 0, b: 0 })?,
+                bg_rgb: cursor_rgb(ct, "bgRgb", Rgb { r: 255, g: 255, b: 255 })?,
+                is_password: ct.bool_or("isPassword", false)?,
+                box_x0: ct.f64_or("boxX0", 0.0)?,
+                box_y0: ct.f64_or("boxY0", 0.0)?,
+                box_x1: ct.f64_or("boxX1", 0.0)?,
+                box_y1: ct.f64_or("boxY1", 0.0)?,
+            })
+        }
+    } else {
+        .None
+    }
+    let videos: Vec<CdpProbeVideo> = []
+    if cur.opt_field("videos")? is .Some(vids) {
+        if !(vids.kind()? is .Null) {
+            let vcur = vids
+            loop {
+                let next = vcur.next_elem()?
+                match next {
+                    .None => break,
+                    .Some(ve) => {
+                        videos.push(CdpProbeVideo {
+                            x0: ve.f64_or("x0", 0.0)?,
+                            y0: ve.f64_or("y0", 0.0)?,
+                            x1: ve.f64_or("x1", 0.0)?,
+                            y1: ve.f64_or("y1", 0.0)?,
+                            playing: ve.bool_or("playing", false)?,
+                            vw: ve.i64_or("vw", 0)?,
+                            vh: ve.i64_or("vh", 0)?,
+                        })
+                        continue
+                    },
+                }
+            }
+        }
+    }
+    CdpProbeResult {
+        screen_x: cur.f64_or("screenX", 0.0)?,
+        screen_y: cur.f64_or("screenY", 0.0)?,
+        outer_w: cur.f64_or("outerW", 0.0)?,
+        outer_h: cur.f64_or("outerH", 0.0)?,
+        inner_w: cur.f64_or("innerW", 0.0)?,
+        inner_h: cur.f64_or("innerH", 0.0)?,
+        dpr: cur.f64_or("dpr", 1.0)?,
+        visibility_state: cur.str_or("visibilityState", "visible")?,
+        has_focus: cur.bool_or("hasFocus", true)?,
+        scroll: scroll,
+        caret: caret,
+        videos: videos,
+    }
+}
+
+/// Projects raw CDP probe CSS coordinates into clamped screen-space `SemanticMessage`.
+pub fn project_probe(probe: CdpProbeResult, screen_w: i64, screen_h: i64) -> SemanticMessage {
+    let raw_dpr = probe.dpr
+    let dpr = if raw_dpr < 0.5 || raw_dpr > 4.0 || std.f64.is_nan(raw_dpr) || std.f64.is_infinite(raw_dpr) {
+        1.0
+    } else {
+        raw_dpr
+    }
+    let outer_h = sanitize_finite(probe.outer_h, 0.0)
+    let inner_h = sanitize_finite(probe.inner_h, 0.0)
+    let outer_w = sanitize_finite(probe.outer_w, 0.0)
+    let inner_w = sanitize_finite(probe.inner_w, 0.0)
+    let chrome_top_px = round_to_i64(std.f64.max(0.0, sanitize_finite(outer_h - inner_h, 0.0)) * dpr)
+    let chrome_left_px = round_to_i64(std.f64.max(0.0, sanitize_finite(outer_w - inner_w, 0.0) * 0.5) * dpr)
+    let vp_w = round_to_i64(std.f64.max(0.0, inner_w) * dpr)
+    let vp_h = round_to_i64(std.f64.max(0.0, inner_h) * dpr)
+
+    let vp_x0 = round_to_i64(sanitize_finite(probe.screen_x, 0.0) * dpr) + chrome_left_px
+    let vp_y0 = round_to_i64(sanitize_finite(probe.screen_y, 0.0) * dpr) + chrome_top_px
+    let clamped_x0 = clamp_i64(vp_x0, 0, screen_w)
+    let clamped_y0 = clamp_i64(vp_y0, 0, screen_h)
+    let clamped_x1 = clamp_i64(vp_x0 + vp_w, clamped_x0, screen_w)
+    let clamped_y1 = clamp_i64(vp_y0 + vp_h, clamped_y0, screen_h)
+
+    let scroll: Option<SemanticScroll> = match probe.scroll {
+        .None => .None,
+        .Some(ps) => {
+            let sx0 = clamp_i64(vp_x0 + round_to_i64(sanitize_finite(ps.x0, 0.0) * dpr), clamped_x0, clamped_x1)
+            let sy0 = clamp_i64(vp_y0 + round_to_i64(sanitize_finite(ps.y0, 0.0) * dpr), clamped_y0, clamped_y1)
+            let sx1 = clamp_i64(vp_x0 + round_to_i64(sanitize_finite(ps.x1, 0.0) * dpr), sx0, clamped_x1)
+            let sy1 = clamp_i64(vp_y0 + round_to_i64(sanitize_finite(ps.y1, 0.0) * dpr), sy0, clamped_y1)
+            if sx1 > sx0 && sy1 > sy0 {
+                let max_top = std.f64.max(0.0, sanitize_finite(ps.max_scroll_top, 0.0))
+                let scroll_top = clamp_f64(sanitize_finite(ps.scroll_top, 0.0), 0.0, max_top)
+                let max_left = std.f64.max(0.0, sanitize_finite(ps.max_scroll_left, 0.0))
+                let scroll_left = clamp_f64(sanitize_finite(ps.scroll_left, 0.0), 0.0, max_left)
+                .Some(SemanticScroll {
+                    x0: sx0,
+                    y0: sy0,
+                    x1: sx1,
+                    y1: sy1,
+                    scroll_top: round_tenth(scroll_top),
+                    max_scroll_top: round_tenth(max_top),
+                    scroll_left: round_tenth(scroll_left),
+                    max_scroll_left: round_tenth(max_left),
+                    bg_rgb: ps.bg_rgb,
+                    y_off: chrome_top_px,
+                    can_scroll_up: scroll_top > 0.5,
+                    can_scroll_down: (max_top - scroll_top) > 0.5,
+                })
+            } else {
+                .None
+            }
+        },
+    }
+
+    let caret: Option<SemanticCaret> = match probe.caret {
+        .None => .None,
+        .Some(pc) => {
+            if pc.is_password {
+                .Some(SemanticCaret {
+                    x: 0,
+                    y: 0,
+                    h: 0,
+                    font_size: 0.0,
+                    font_family: "",
+                    fg_rgb: Rgb { r: 0, g: 0, b: 0 },
+                    bg_rgb: Rgb { r: 0, g: 0, b: 0 },
+                    is_password: true,
+                    box_x0: 0,
+                    box_y0: 0,
+                    box_x1: 0,
+                    box_y1: 0,
+                })
+            } else {
+                let ch = round_to_i64(sanitize_finite(pc.h, 0.0) * dpr)
+                if ch >= 6 && ch <= 240 {
+                    let cx = clamp_i64(vp_x0 + round_to_i64(sanitize_finite(pc.x, 0.0) * dpr), clamped_x0, clamped_x1)
+                    let cy = clamp_i64(vp_y0 + round_to_i64(sanitize_finite(pc.y, 0.0) * dpr), clamped_y0, clamped_y1)
+                    let fs = clamp_f64(sanitize_finite(pc.font_size, 14.0) * dpr, 8.0, 96.0)
+                    let bx0 = clamp_i64(vp_x0 + round_to_i64(sanitize_finite(pc.box_x0, 0.0) * dpr), clamped_x0, clamped_x1)
+                    let by0 = clamp_i64(vp_y0 + round_to_i64(sanitize_finite(pc.box_y0, 0.0) * dpr), clamped_y0, clamped_y1)
+                    let bx1 = clamp_i64(vp_x0 + round_to_i64(sanitize_finite(pc.box_x1, 0.0) * dpr), bx0, clamped_x1)
+                    let by1 = clamp_i64(vp_y0 + round_to_i64(sanitize_finite(pc.box_y1, 0.0) * dpr), by0, clamped_y1)
+                    .Some(SemanticCaret {
+                        x: cx,
+                        y: cy,
+                        h: ch,
+                        font_size: round_tenth(fs),
+                        font_family: trim_utf8(pc.font_family, MAX_SEMANTIC_FONT_FAMILY_LEN),
+                        fg_rgb: pc.fg_rgb,
+                        bg_rgb: pc.bg_rgb,
+                        is_password: false,
+                        box_x0: bx0,
+                        box_y0: by0,
+                        box_x1: bx1,
+                        box_y1: by1,
+                    })
+                } else {
+                    .None
+                }
+            }
+        },
+    }
+
+    let videos: Vec<SemanticVideo> = []
+    for v in probe.videos {
+        if videos.len() >= MAX_SEMANTIC_VIDEOS {
+            break
+        }
+        let vx0 = clamp_i64(vp_x0 + round_to_i64(sanitize_finite(v.x0, 0.0) * dpr), clamped_x0, clamped_x1)
+        let vy0 = clamp_i64(vp_y0 + round_to_i64(sanitize_finite(v.y0, 0.0) * dpr), clamped_y0, clamped_y1)
+        let vx1 = clamp_i64(vp_x0 + round_to_i64(sanitize_finite(v.x1, 0.0) * dpr), vx0, clamped_x1)
+        let vy1 = clamp_i64(vp_y0 + round_to_i64(sanitize_finite(v.y1, 0.0) * dpr), vy0, clamped_y1)
+        if vx1 - vx0 < 16 || vy1 - vy0 < 16 {
+            continue
+        }
+        videos.push(SemanticVideo {
+            x0: vx0,
+            y0: vy0,
+            x1: vx1,
+            y1: vy1,
+            playing: v.playing,
+            vw: if v.vw > 0 { v.vw } else { 0 },
+            vh: if v.vh > 0 { v.vh } else { 0 },
+        })
+    }
+
+    SemanticMessage {
+        msg_type: "semantic",
+        seq: 0,
+        active: true,
+        smooth_wheel: clamped_x1 > clamped_x0 && clamped_y1 > clamped_y0,
+        dpr: round_hundredth(dpr),
+        vp_x0: clamped_x0,
+        vp_y0: clamped_y0,
+        vp_x1: clamped_x1,
+        vp_y1: clamped_y1,
+        scroll: scroll,
+        caret: caret,
+        videos: videos,
+    }
+}
+
+/// Checks semantic equality ignoring `seq` and sub-pixel scroll jitter (< 1 px).
+pub fn semantic_messages_equal(a: SemanticMessage, b: SemanticMessage) -> bool {
+    if a.active != b.active
+        || a.smooth_wheel != b.smooth_wheel
+        || a.dpr != b.dpr
+        || a.vp_x0 != b.vp_x0
+        || a.vp_y0 != b.vp_y0
+        || a.vp_x1 != b.vp_x1
+        || a.vp_y1 != b.vp_y1 {
+        return false
+    }
+    let scroll_eq = match (a.scroll, b.scroll) {
+        (.None, .None) => true,
+        (.Some(sa), .Some(sb)) => {
+            sa.x0 == sb.x0
+                && sa.y0 == sb.y0
+                && sa.x1 == sb.x1
+                && sa.y1 == sb.y1
+                && sa.bg_rgb == sb.bg_rgb
+                && sa.y_off == sb.y_off
+                && sa.can_scroll_up == sb.can_scroll_up
+                && sa.can_scroll_down == sb.can_scroll_down
+                && std.f64.abs(sa.scroll_top - sb.scroll_top) < 1.0
+                && std.f64.abs(sa.max_scroll_top - sb.max_scroll_top) < 1.0
+                && std.f64.abs(sa.scroll_left - sb.scroll_left) < 1.0
+                && std.f64.abs(sa.max_scroll_left - sb.max_scroll_left) < 1.0
+        },
+        _ => false,
+    }
+    if !scroll_eq {
+        return false
+    }
+    let caret_eq = match (a.caret, b.caret) {
+        (.None, .None) => true,
+        (.Some(ca), .Some(cb)) => ca == cb,
+        _ => false,
+    }
+    if !caret_eq {
+        return false
+    }
+    if a.videos.len() != b.videos.len() {
+        return false
+    }
+    for i in 0..a.videos.len() {
+        if a.videos[i] != b.videos[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_rgb_json(mut out: std.bytes.Bytes, c: Rgb) {
+    out.push_byte('[')
+    out.push_u64(c.r.to_u64())
+    out.push_byte(',')
+    out.push_u64(c.g.to_u64())
+    out.push_byte(',')
+    out.push_u64(c.b.to_u64())
+    out.push_byte(']')
+}
+
+priv fn push_f64_json(mut out: std.bytes.Bytes, v: f64, decimals: u8) {
+    let tmp = ""
+    std.text.push_f64(mut tmp, v, decimals)
+    out.push_str(tmp)
+}
+
+priv fn push_bool_json(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+/// Serializes a `SemanticMessage` as compact JSON matching the Go wire schema.
+pub fn encode_semantic_message(msg: SemanticMessage) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"t\":")
+    std.json.push_str(mut out, msg.msg_type)
+    out.push_str(",\"seq\":")
+    out.push_u64(msg.seq)
+    out.push_str(",\"active\":")
+    push_bool_json(mut out, msg.active)
+    out.push_str(",\"smoothWheel\":")
+    push_bool_json(mut out, msg.smooth_wheel)
+    if msg.dpr != 0.0 {
+        out.push_str(",\"dpr\":")
+        push_f64_json(mut out, msg.dpr, 2)
+    }
+    if msg.vp_x0 != 0 {
+        out.push_str(",\"vpX0\":")
+        out.push_i64(msg.vp_x0)
+    }
+    if msg.vp_y0 != 0 {
+        out.push_str(",\"vpY0\":")
+        out.push_i64(msg.vp_y0)
+    }
+    if msg.vp_x1 != 0 {
+        out.push_str(",\"vpX1\":")
+        out.push_i64(msg.vp_x1)
+    }
+    if msg.vp_y1 != 0 {
+        out.push_str(",\"vpY1\":")
+        out.push_i64(msg.vp_y1)
+    }
+    if msg.scroll is .Some(sc) {
+        out.push_str(",\"scroll\":{\"x0\":")
+        out.push_i64(sc.x0)
+        out.push_str(",\"y0\":")
+        out.push_i64(sc.y0)
+        out.push_str(",\"x1\":")
+        out.push_i64(sc.x1)
+        out.push_str(",\"y1\":")
+        out.push_i64(sc.y1)
+        out.push_str(",\"scrollTop\":")
+        push_f64_json(mut out, sc.scroll_top, 1)
+        out.push_str(",\"maxScrollTop\":")
+        push_f64_json(mut out, sc.max_scroll_top, 1)
+        if sc.scroll_left != 0.0 {
+            out.push_str(",\"scrollLeft\":")
+            push_f64_json(mut out, sc.scroll_left, 1)
+        }
+        if sc.max_scroll_left != 0.0 {
+            out.push_str(",\"maxScrollLeft\":")
+            push_f64_json(mut out, sc.max_scroll_left, 1)
+        }
+        out.push_str(",\"bgRgb\":")
+        push_rgb_json(mut out, sc.bg_rgb)
+        if sc.y_off != 0 {
+            out.push_str(",\"yOff\":")
+            out.push_i64(sc.y_off)
+        }
+        out.push_str(",\"canScrollUp\":")
+        push_bool_json(mut out, sc.can_scroll_up)
+        out.push_str(",\"canScrollDown\":")
+        push_bool_json(mut out, sc.can_scroll_down)
+        out.push_byte('}')
+    }
+    if msg.caret is .Some(ct) {
+        out.push_str(",\"caret\":{\"x\":")
+        out.push_i64(ct.x)
+        out.push_str(",\"y\":")
+        out.push_i64(ct.y)
+        out.push_str(",\"h\":")
+        out.push_i64(ct.h)
+        if ct.font_size != 0.0 {
+            out.push_str(",\"fontSize\":")
+            push_f64_json(mut out, ct.font_size, 1)
+        }
+        if !ct.font_family.is_empty() {
+            out.push_str(",\"fontFamily\":")
+            std.json.push_str(mut out, ct.font_family)
+        }
+        if !ct.is_password {
+            out.push_str(",\"fgRgb\":")
+            push_rgb_json(mut out, ct.fg_rgb)
+            out.push_str(",\"bgRgb\":")
+            push_rgb_json(mut out, ct.bg_rgb)
+        }
+        out.push_str(",\"isPassword\":")
+        push_bool_json(mut out, ct.is_password)
+        if ct.box_x1 > ct.box_x0 || ct.box_y1 > ct.box_y0 {
+            out.push_str(",\"boxX0\":")
+            out.push_i64(ct.box_x0)
+            out.push_str(",\"boxY0\":")
+            out.push_i64(ct.box_y0)
+            out.push_str(",\"boxX1\":")
+            out.push_i64(ct.box_x1)
+            out.push_str(",\"boxY1\":")
+            out.push_i64(ct.box_y1)
+        }
+        out.push_byte('}')
+    }
+    out.push_str(",\"videos\":[")
+    for i in 0..msg.videos.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let v = msg.videos[i]
+        out.push_str("{\"x0\":")
+        out.push_i64(v.x0)
+        out.push_str(",\"y0\":")
+        out.push_i64(v.y0)
+        out.push_str(",\"x1\":")
+        out.push_i64(v.x1)
+        out.push_str(",\"y1\":")
+        out.push_i64(v.y1)
+        out.push_str(",\"playing\":")
+        push_bool_json(mut out, v.playing)
+        out.push_str(",\"vw\":")
+        out.push_i64(v.vw)
+        out.push_str(",\"vh\":")
+        out.push_i64(v.vh)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn SemanticBridgeState.new(screen_w: i64, screen_h: i64) -> SemanticBridgeState {
+    SemanticBridgeState {
+        screen_w: if screen_w > 0 { screen_w } else { 1920 },
+        screen_h: if screen_h > 0 { screen_h } else { 1080 },
+        seq: 0,
+        last_msg: .None,
+        last_json: "",
+        last_dpr: 1.0,
+        vp_x0: 0,
+        vp_y0: 0,
+        vp_x1: 0,
+        vp_y1: 0,
+        has_viewport: false,
+        ptr_screen_x: 0.0,
+        ptr_screen_y: 0.0,
+        has_pointer: false,
+        smooth_wheels_dispatched: 0,
+        smooth_wheel_fallbacks: 0,
+        semantic_broadcasts: 0,
+    }
+}
+
+pub fn SemanticBridgeState.set_screen_size(mut st: SemanticBridgeState, w: i64, h: i64) {
+    if w > 0 && h > 0 {
+        st.screen_w = w
+        st.screen_h = h
+    }
+}
+
+pub fn SemanticBridgeState.update_pointer_norm(mut st: SemanticBridgeState, nx: f64, ny: f64) {
+    if std.f64.is_nan(nx) || std.f64.is_infinite(nx) || std.f64.is_nan(ny) || std.f64.is_infinite(ny) {
+        return
+    }
+    let cx = clamp_f64(nx, 0.0, 1.0)
+    let cy = clamp_f64(ny, 0.0, 1.0)
+    let max_x = if st.screen_w > 1 { st.screen_w - 1 } else { 1 }
+    let max_y = if st.screen_h > 1 { st.screen_h - 1 } else { 1 }
+    st.ptr_screen_x = cx * max_x.to_f64()
+    st.ptr_screen_y = cy * max_y.to_f64()
+    st.has_pointer = true
+}
+
+priv fn publish_message(mut st: SemanticBridgeState, move msg: SemanticMessage) -> Option<str> {
+    if msg.active && msg.vp_x1 > msg.vp_x0 && msg.vp_y1 > msg.vp_y0 {
+        st.vp_x0 = msg.vp_x0
+        st.vp_y0 = msg.vp_y0
+        st.vp_x1 = msg.vp_x1
+        st.vp_y1 = msg.vp_y1
+        st.last_dpr = if msg.dpr > 0.0 { msg.dpr } else { 1.0 }
+        st.has_viewport = true
+    } else if !msg.active {
+        st.has_viewport = false
+    }
+    if st.last_msg is .Some(prev) {
+        if semantic_messages_equal(prev, msg) {
+            return .None
+        }
+    }
+    st.seq += 1
+    msg.seq = st.seq
+    let payload = encode_semantic_message(msg)
+    st.last_msg = .Some(msg)
+    st.last_json = payload.clone()
+    st.semantic_broadcasts += 1
+    .Some(payload)
+}
+
+/// Applies a probe result and returns the encoded JSON delta when state changed.
+pub fn SemanticBridgeState.apply_probe(mut st: SemanticBridgeState, probe: CdpProbeResult) -> Option<str> {
+    let msg = project_probe(probe, st.screen_w, st.screen_h)
+    publish_message(mut st, move msg)
+}
+
+/// Marks the semantic bridge inactive and emits the inactive JSON delta if previously active.
+pub fn SemanticBridgeState.mark_inactive(mut st: SemanticBridgeState) -> Option<str> {
+    let msg = SemanticMessage {
+        msg_type: "semantic",
+        seq: 0,
+        active: false,
+        smooth_wheel: false,
+        dpr: 0.0,
+        vp_x0: 0,
+        vp_y0: 0,
+        vp_x1: 0,
+        vp_y1: 0,
+        scroll: .None,
+        caret: .None,
+        videos: [],
+    }
+    publish_message(mut st, move msg)
+}
+
+/// Transforms a screen-space wheel event into clamped viewport CSS pixels for CDP dispatch.
+pub fn SemanticBridgeState.plan_smooth_wheel(
+    mut st: SemanticBridgeState,
+    x_in: f64,
+    y_in: f64,
+    dx_px: f64,
+    dy_px: f64,
+) -> Option<WheelDispatch> {
+    if std.f64.is_nan(x_in)
+        || std.f64.is_infinite(x_in)
+        || std.f64.is_nan(y_in)
+        || std.f64.is_infinite(y_in)
+        || std.f64.is_nan(dx_px)
+        || std.f64.is_infinite(dx_px)
+        || std.f64.is_nan(dy_px)
+        || std.f64.is_infinite(dy_px)
+        || (dx_px == 0.0 && dy_px == 0.0) {
+        st.smooth_wheel_fallbacks += 1
+        return .None
+    }
+    let (x, y) = if x_in < 0.0 || y_in < 0.0 {
+        if st.has_pointer {
+            (st.ptr_screen_x, st.ptr_screen_y)
+        } else if st.has_viewport {
+            ((st.vp_x0 + st.vp_x1).to_f64() * 0.5, (st.vp_y0 + st.vp_y1).to_f64() * 0.5)
+        } else {
+            (x_in, y_in)
+        }
+    } else {
+        st.ptr_screen_x = x_in
+        st.ptr_screen_y = y_in
+        st.has_pointer = true
+        (x_in, y_in)
+    }
+    if !st.has_viewport || st.vp_x1 <= st.vp_x0 || st.vp_y1 <= st.vp_y0 {
+        st.smooth_wheel_fallbacks += 1
+        return .None
+    }
+    if x < st.vp_x0.to_f64() || x >= st.vp_x1.to_f64() || y < st.vp_y0.to_f64() || y >= st.vp_y1.to_f64() {
+        st.smooth_wheel_fallbacks += 1
+        return .None
+    }
+    let dpr = if st.last_dpr > 0.0 { st.last_dpr } else { 1.0 }
+    let vx = (x - st.vp_x0.to_f64()) / dpr
+    let vy = (y - st.vp_y0.to_f64()) / dpr
+    let dx = clamp_f64(dx_px, -MAX_SMOOTH_WHEEL_DELTA_PX, MAX_SMOOTH_WHEEL_DELTA_PX)
+    let dy = clamp_f64(dy_px, -MAX_SMOOTH_WHEEL_DELTA_PX, MAX_SMOOTH_WHEEL_DELTA_PX)
+    st.smooth_wheels_dispatched += 1
+    .Some(WheelDispatch { vx: vx, vy: vy, dx: dx, dy: dy })
+}
+
+/// Encodes a CDP JSON-RPC request frame.
+pub fn encode_cdp_request(id: i64, method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + method.len() + params_json.len())
+    out.push_str("{\"id\":")
+    out.push_i64(id)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, method)
+    if !params_json.is_empty() {
+        out.push_str(",\"params\":")
+        out.push_str(params_json)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Encodes an `Input.dispatchMouseEvent` smooth wheel CDP command.
+pub fn encode_cdp_mouse_wheel(id: i64, w: WheelDispatch) -> str {
+    let params = std.bytes.Bytes.with_capacity(96)
+    params.push_str("{\"type\":\"mouseWheel\",\"x\":")
+    push_f64_json(mut params, w.vx, 2)
+    params.push_str(",\"y\":")
+    push_f64_json(mut params, w.vy, 2)
+    params.push_str(",\"deltaX\":")
+    push_f64_json(mut params, w.dx, 2)
+    params.push_str(",\"deltaY\":")
+    push_f64_json(mut params, w.dy, 2)
+    params.push_byte('}')
+    encode_cdp_request(id, "Input.dispatchMouseEvent", std.bytes.Bytes.into_str_lossy(move params))
+}

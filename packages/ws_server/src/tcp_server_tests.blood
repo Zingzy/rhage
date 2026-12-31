@@ -1,0 +1,400 @@
+namespace rhage.ws_server.tcp_server
+
+priv fn pump_until_bytes(mut srv: TcpServer, fd: std.os.Fd, mut buf: std.bytes.Bytes, min_bytes: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    loop (iter: u64 = 0) {
+        if buf.len() >= min_bytes {
+            break true
+        }
+        if iter >= 120 {
+            break false
+        }
+        let _ = try { srv.step(.Some(5_000_000))? } catch { std.sys.IoError { .. } => 0 }
+        let _ = try {
+            std.sys.Net.recv_upto(fd, mut buf, 16_384)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        continue(iter + 1)
+    }
+}
+
+priv fn pump_until_contains(mut srv: TcpServer, fd: std.os.Fd, mut buf: std.bytes.Bytes, needle: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    loop (iter: u64 = 0) {
+        if std.bytes.find(buf, 0, buf.len(), needle) < buf.len() {
+            break true
+        }
+        if iter >= 120 {
+            break false
+        }
+        let _ = try { srv.step(.Some(5_000_000))? } catch { std.sys.IoError { .. } => 0 }
+        let _ = try {
+            std.sys.Net.recv_upto(fd, mut buf, 16_384)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        continue(iter + 1)
+    }
+}
+
+priv fn open_loopback_client(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if nb_err is .Some(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    fd
+}
+
+priv fn send_all_nb(mut srv: TcpServer, fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(data)
+    let _ = loop (at: u64 = 0, iter: u64 = 0) {
+        if at >= tx.len() || iter >= 100 {
+            break at
+        }
+        let wrote: u64 = try {
+            std.sys.Net.send_from(fd, tx, at)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        let _ = try { srv.step(.Some(2_000_000))? } catch { std.sys.IoError { .. } => 0 }
+        continue(at + wrote, iter + 1)
+    }
+}
+
+test "loopback http auth cookies clipboard assets and cors" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let auth = rhage.ws_server.auth.TokenAuth.new("loop-secret")
+        let state = rhage.ws_server.http_router.ServerState.new()
+        let srv = TcpServer.bind(std.sys.Ipv4Addr.LOCALHOST, 0, auth, state, TcpServerConfig { echo_ws: true })?
+        let port = srv.port
+        assert port > 0
+
+        // Unauthenticated /stats -> 401.
+        let c1 = open_loopback_client(port)?
+        send_all_nb(mut srv, c1, "GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        let r1 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, c1, mut r1, b"401 Unauthorized")
+        std.sys.Net.close_quiet(move c1)
+
+        // Authenticated /stats?token=... -> 200 + Set-Cookie.
+        let c2 = open_loopback_client(port)?
+        send_all_nb(mut srv, c2, "GET /stats?token=loop-secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        let r2 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, c2, mut r2, b"\"ok\":true")
+        let s2 = std.bytes.Bytes.into_str_lossy(move r2)
+        assert s2.contains("200 OK")
+        assert s2.contains("Set-Cookie: rhage_token=loop-secret")
+        std.sys.Net.close_quiet(move c2)
+
+        // Public embedded asset /rhage-viewer.js without auth.
+        let c3 = open_loopback_client(port)?
+        send_all_nb(mut srv, c3, "GET /rhage-viewer.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        let r3 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, c3, mut r3, b"pulse-viewer")
+        let s3 = std.bytes.Bytes.into_str_lossy(move r3)
+        assert s3.contains("application/javascript")
+        std.sys.Net.close_quiet(move c3)
+
+        // POST /clipboard then GET /clipboard using cookie auth.
+        let body = "{\"text\":\"from-loopback\"}"
+        let post_req = "POST /clipboard HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: rhage_token=loop-secret\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        let c4 = open_loopback_client(port)?
+        send_all_nb(mut srv, c4, post_req)
+        let r4 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, c4, mut r4, b"\"ok\":true")
+        std.sys.Net.close_quiet(move c4)
+
+        let c5 = open_loopback_client(port)?
+        send_all_nb(mut srv, c5, "GET /clipboard HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: pulse_token=loop-secret\r\nConnection: close\r\n\r\n")
+        let r5 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, c5, mut r5, b"from-loopback")
+        std.sys.Net.close_quiet(move c5)
+
+        TcpServer.close(move srv)
+    }
+}
+
+test "loopback concurrent websocket handshake echo ping pong and close" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let auth = rhage.ws_server.auth.TokenAuth.new("ws-secret")
+        let state = rhage.ws_server.http_router.ServerState.new()
+        let srv = TcpServer.bind(std.sys.Ipv4Addr.LOCALHOST, 0, auth, state, TcpServerConfig { echo_ws: true })?
+        let port = srv.port
+
+        let req_a = "GET /ws?token=ws-secret HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let req_b = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ws-secret\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+        let ca = open_loopback_client(port)?
+        let cb_opt: Option<std.os.Fd> = try {
+            .Some(open_loopback_client(port)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(cb) = cb_opt else {
+            std.sys.Net.close_quiet(move ca)
+            TcpServer.close(move srv)
+            assert false
+            return
+        }
+        send_all_nb(mut srv, ca, req_a)
+        send_all_nb(mut srv, cb, req_b)
+
+        let ra = std.bytes.Bytes.new()
+        let rb = std.bytes.Bytes.new()
+        let got_hdrs = pump_until_contains(mut srv, ca, mut ra, b"\r\n\r\n")
+            && pump_until_contains(mut srv, cb, mut rb, b"\r\n\r\n")
+        assert got_hdrs
+        let hdr_a = std.bytes.Bytes.into_str_lossy(move ra)
+        let hdr_b = std.bytes.Bytes.into_str_lossy(move rb)
+        assert hdr_a.contains("101 Switching Protocols")
+        assert hdr_a.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert hdr_b.contains("101 Switching Protocols")
+        assert srv.ws_client_count() == 2
+
+        // Client A sends masked text + ping; Client B sends masked binary.
+        let wa = std.bytes.Bytes.new()
+        rhage.ws_server.ws.encode_masked_frame_into(rhage.ws_server.ws.OP_TEXT, true, [1, 2, 3, 4], "ping-echo", mut wa)
+        rhage.ws_server.ws.encode_masked_frame_into(rhage.ws_server.ws.OP_PING, true, [5, 6, 7, 8], "hb", mut wa)
+        send_all_nb(mut srv, ca, wa)
+
+        let bin_msg: Vec<u8> = [0x06, 0x01, 0x02, 0x03, 0x04, 0x05]
+        let wb = std.bytes.Bytes.new()
+        rhage.ws_server.ws.encode_masked_frame_into(rhage.ws_server.ws.OP_BINARY, true, [9, 8, 7, 6], bin_msg, mut wb)
+        send_all_nb(mut srv, cb, wb)
+
+        // Expected on A: auto-pong "hb" (4B) + echoed text "ping-echo" (11B) = 15B.
+        let fa = std.bytes.Bytes.new()
+        assert pump_until_bytes(mut srv, ca, mut fa, 15)
+        let text_pong_ok = try {
+            match rhage.ws_server.ws.decode_server_frame(fa, 1024)? {
+                .Frame { frame, consumed } => {
+                    let ok1 = frame.opcode == rhage.ws_server.ws.OP_PONG
+                        && std.text.from_utf8(frame.payload)? == "hb"
+                    let ok2 = match rhage.ws_server.ws.decode_server_frame(fa.view_range(consumed, fa.len()), 1024)? {
+                        .Frame { frame: text_f, .. } => {
+                            text_f.opcode == rhage.ws_server.ws.OP_TEXT
+                                && std.text.from_utf8(text_f.payload)? == "ping-echo"
+                        },
+                        .NeedMore => false,
+                    }
+                    ok1 && ok2
+                },
+                .NeedMore => false,
+            }
+        } catch {
+            rhage.ws_server.ws.WsError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert text_pong_ok
+
+        // Expected on B: binary 6B payload (8B frame).
+        let fb = std.bytes.Bytes.new()
+        assert pump_until_bytes(mut srv, cb, mut fb, 8)
+        let bin_ok = try {
+            match rhage.ws_server.ws.decode_server_frame(fb, 1024)? {
+                .Frame { frame, .. } => frame.opcode == rhage.ws_server.ws.OP_BINARY && std.bytes.eq(frame.payload, bin_msg),
+                .NeedMore => false,
+            }
+        } catch {
+            rhage.ws_server.ws.WsError { .. } => false,
+        }
+        assert bin_ok
+
+        // Close handshake on A.
+        let close_pl = std.bytes.Bytes.new()
+        close_pl.push_u16_be(rhage.ws_server.ws.CLOSE_NORMAL)
+        let wc = std.bytes.Bytes.new()
+        rhage.ws_server.ws.encode_masked_frame_into(rhage.ws_server.ws.OP_CLOSE, true, [4, 3, 2, 1], close_pl, mut wc)
+        send_all_nb(mut srv, ca, wc)
+        let fc = std.bytes.Bytes.new()
+        assert pump_until_bytes(mut srv, ca, mut fc, 4)
+        let close_ok = try {
+            match rhage.ws_server.ws.decode_server_frame(fc, 1024)? {
+                .Frame { frame, .. } => frame.opcode == rhage.ws_server.ws.OP_CLOSE,
+                .NeedMore => false,
+            }
+        } catch {
+            rhage.ws_server.ws.WsError { .. } => false,
+        }
+        assert close_ok
+
+        let evs = srv.drain_events()
+        assert evs.len() >= 5
+
+        std.sys.Net.close_quiet(move ca)
+        std.sys.Net.close_quiet(move cb)
+        TcpServer.close(move srv)
+    }
+}
+
+test "loopback pipelined http keep-alive transfer-encoding 501 and ws protocol teardown closed event" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let auth = rhage.ws_server.auth.TokenAuth.new("pipe-secret")
+        let state = rhage.ws_server.http_router.ServerState.new()
+        let srv = TcpServer.bind(std.sys.Ipv4Addr.LOCALHOST, 0, auth, state, TcpServerConfig { echo_ws: true })?
+        let port = srv.port
+
+        // Pipelined HTTP/1.1 keep-alive: 2 requests in one TCP write must both get responses.
+        let c1 = open_loopback_client(port)?
+        let pipelined = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        send_all_nb(mut srv, c1, pipelined)
+        let r1 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, c1, mut r1, b"\r\n\r\nok\n")
+        let s1 = std.bytes.Bytes.into_str_lossy(move r1)
+        assert s1.contains("\"engine\":\"rhage\"")
+        assert s1.contains("ok\n")
+        std.sys.Net.close_quiet(move c1)
+
+        // Transfer-Encoding is rejected with 501 Not Implemented.
+        let c2 = open_loopback_client(port)?
+        send_all_nb(mut srv, c2, "POST /clipboard HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        let r2 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, c2, mut r2, b"501 Not Implemented")
+        std.sys.Net.close_quiet(move c2)
+
+        // WsOpen protocol error (unmasked client frame piggybacked on upgrade) must emit Closed.
+        let c3 = open_loopback_client(port)?
+        let req_bad_ws = std.bytes.Bytes.new()
+        req_bad_ws.push_str("GET /ws?token=pipe-secret HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        // Unmasked client text frame -> protocol error 1002.
+        req_bad_ws.push_bytes([0x81, 0x02, 'h', 'i'])
+        send_all_nb(mut srv, c3, req_bad_ws)
+        let r3 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, c3, mut r3, b"101 Switching Protocols")
+        for _ in 0..20 {
+            let _ = try { srv.step(.Some(2_000_000))? } catch { std.sys.IoError { .. } => 0 }
+        }
+        let evs = srv.drain_events()
+        let saw_connected = false
+        let closed_count: u64 = 0
+        let closed_code: u16 = 0
+        for ev in evs {
+            match ev {
+                .Connected { .. } => saw_connected = true,
+                .Closed { code, .. } => {
+                    closed_count += 1
+                    closed_code = code
+                },
+                _ => (),
+            }
+        }
+        assert saw_connected
+        assert closed_count == 1
+        assert closed_code == rhage.ws_server.ws.CLOSE_PROTOCOL_ERROR
+        assert srv.ws_client_count() == 0
+        std.sys.Net.close_quiet(move c3)
+
+        TcpServer.close(move srv)
+    }
+}
+
+test "loopback idle http connection is reaped by idle_timeout_ns" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let auth = rhage.ws_server.auth.TokenAuth.disabled()
+        let state = rhage.ws_server.http_router.ServerState.new()
+        let srv = TcpServer.bind(
+            std.sys.Ipv4Addr.LOCALHOST,
+            0,
+            auth,
+            state,
+            TcpServerConfig { idle_timeout_ns: 25_000_000 },
+        )?
+        let port = srv.port
+        let idle = open_loopback_client(port)?
+        for _ in 0..20 {
+            let _ = try { srv.step(.Some(5_000_000))? } catch { std.sys.IoError { .. } => 0 }
+            if srv.client_count() == 1 { break }
+        }
+        assert srv.client_count() == 1
+        for _ in 0..30 {
+            let _ = try { srv.step(.Some(5_000_000))? } catch { std.sys.IoError { .. } => 0 }
+            if srv.client_count() == 0 { break }
+        }
+        assert srv.client_count() == 0
+        std.sys.Net.close_quiet(move idle)
+        TcpServer.close(move srv)
+    }
+}
+
+test "loopback ws outbox overflow and peer drop each emit exactly one Closed event" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let auth = rhage.ws_server.auth.TokenAuth.disabled()
+        let state = rhage.ws_server.http_router.ServerState.new()
+        let srv = TcpServer.bind(
+            std.sys.Ipv4Addr.LOCALHOST,
+            0,
+            auth,
+            state,
+            TcpServerConfig { max_outbox_bytes: 32_768 },
+        )?
+        let port = srv.port
+        let upgrade_req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+        // Case 1: Slow/unread client causes outbox > max_outbox_bytes -> teardown emits Closed.
+        let slow = open_loopback_client(port)?
+        send_all_nb(mut srv, slow, upgrade_req)
+        let r1 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, slow, mut r1, b"101 Switching Protocols")
+        let evs1 = srv.drain_events()
+        let slow_fd: i32 = -1
+        for ev in evs1 {
+            if ev is .Connected { fd } { slow_fd = fd }
+        }
+        assert slow_fd >= 0
+
+        let chunk: Vec<u8> = Vec.filled<u8>(16_384, 0x5Au8)
+        let tripped = false
+        for _ in 0..256 {
+            if !srv.send_ws_binary(slow_fd, chunk) {
+                tripped = true
+                break
+            }
+        }
+        assert tripped
+        assert srv.ws_client_count() == 0
+        let evs_closed1 = srv.drain_events()
+        let closed1: u64 = 0
+        for ev in evs_closed1 {
+            if ev is .Closed { fd, .. } {
+                if fd == slow_fd { closed1 += 1 }
+            }
+        }
+        assert closed1 == 1
+        std.sys.Net.close_quiet(move slow)
+
+        // Case 2: Abrupt client TCP close -> teardown emits exactly one Closed.
+        let drop_c = open_loopback_client(port)?
+        send_all_nb(mut srv, drop_c, upgrade_req)
+        let r2 = std.bytes.Bytes.new()
+        assert pump_until_contains(mut srv, drop_c, mut r2, b"101 Switching Protocols")
+        let evs2 = srv.drain_events()
+        let drop_fd: i32 = -1
+        for ev in evs2 {
+            if ev is .Connected { fd } { drop_fd = fd }
+        }
+        assert drop_fd >= 0
+        std.sys.Net.close_quiet(move drop_c)
+        for _ in 0..30 {
+            let _ = try { srv.step(.Some(5_000_000))? } catch { std.sys.IoError { .. } => 0 }
+            if srv.ws_client_count() == 0 { break }
+        }
+        assert srv.ws_client_count() == 0
+        let evs_closed2 = srv.drain_events()
+        let closed2: u64 = 0
+        for ev in evs_closed2 {
+            if ev is .Closed { fd, .. } {
+                if fd == drop_fd { closed2 += 1 }
+            }
+        }
+        assert closed2 == 1
+
+        TcpServer.close(move srv)
+    }
+}

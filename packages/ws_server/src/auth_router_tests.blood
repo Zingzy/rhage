@@ -1,0 +1,397 @@
+namespace rhage.ws_server.http_router
+
+priv fn make_req(method: str, target: str, headers: [(str, str)], body: str) -> HttpRequest {
+    let hdrs: Vec<HttpHeader> = []
+    for pair in headers {
+        hdrs.push(HttpHeader { name: pair.0.clone(), value: pair.1.clone() })
+    }
+    let (path, query) = try {
+        let p = target.split_once("?")?
+        (p.before, p.after)
+    } catch {
+        std.NotFound {} => (target.clone(), ""),
+    }
+    HttpRequest {
+        method: method.clone(),
+        target: target.clone(),
+        path: path,
+        query: query,
+        version: "HTTP/1.1",
+        headers: hdrs,
+        body: std.bytes.of_str(body),
+    }
+}
+
+test "generate_token produces 32 url-safe chars" {
+    provide { std.sys.Random.Live } {
+        let t1 = rhage.ws_server.auth.generate_token()?
+        let t2 = rhage.ws_server.auth.generate_token()?
+        assert t1.len() == 32
+        assert t2.len() == 32
+        assert t1 != t2
+    }
+}
+
+test "token auth verifies query bearer and pulse/rhage cookies" {
+    let auth = rhage.ws_server.auth.TokenAuth.new("secret-tok-123")
+    assert auth.enabled()
+    assert auth.verify("secret-tok-123")
+    assert !auth.verify("secret-tok-124")
+    assert !auth.verify("secret")
+    assert !auth.verify("")
+
+    let r_query = auth.authenticate("foo=1&token=secret-tok-123", [])
+    assert r_query.ok && r_query.from_query
+
+    let bearer_hdrs: Vec<(str, str)> = [("Authorization", "bearer secret-tok-123")]
+    let r_bearer = auth.authenticate("", bearer_hdrs)
+    assert r_bearer.ok && !r_bearer.from_query
+
+    let pulse_hdrs: Vec<(str, str)> = [("Cookie", "other=1; pulse_token=secret-tok-123")]
+    let r_pulse = auth.authenticate("", pulse_hdrs)
+    assert r_pulse.ok && !r_pulse.from_query
+
+    let rhage_hdrs: Vec<(str, str)> = [("Cookie", "rhage_token=secret-tok-123")]
+    let r_rhage = auth.authenticate("", rhage_hdrs)
+    assert r_rhage.ok && !r_rhage.from_query
+
+    let bad = auth.authenticate("token=wrong", [])
+    assert !bad.ok && !bad.from_query
+}
+
+test "cookie flags switch SameSite and Secure for https and X-Forwarded-Proto" {
+    let auth = rhage.ws_server.auth.TokenAuth.new("tok")
+    let plain = auth.format_set_cookie(false, [])
+    assert plain == "rhage_token=tok; Path=/; HttpOnly; SameSite=Lax"
+
+    let tls = auth.format_set_cookie(true, [])
+    assert tls == "rhage_token=tok; Path=/; HttpOnly; SameSite=None; Secure"
+
+    let proxy_hdrs: Vec<(str, str)> = [("X-Forwarded-Proto", "https, http")]
+    let proxied = auth.format_set_cookie(false, proxy_hdrs)
+    assert proxied == "rhage_token=tok; Path=/; HttpOnly; SameSite=None; Secure"
+
+    let http_hdrs: Vec<(str, str)> = [("X-Forwarded-Proto", "http")]
+    let not_https = auth.format_set_cookie(false, http_hdrs)
+    assert not_https == "rhage_token=tok; Path=/; HttpOnly; SameSite=Lax"
+
+    let url = rhage.ws_server.auth.format_access_url("0.0.0.0:18774", "a+b")
+    assert url == "http://127.0.0.1:18774/?token=a%2Bb"
+}
+
+test "http request parser handles partial reads and oversized guards" {
+    let raw = "POST /clipboard?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 13\r\n\r\n{\"text\":\"hi\"}"
+    match parse_http_request(raw[0..20], 4096, 1024) {
+        .NeedMore => assert true,
+        _ => assert false,
+    }
+    match parse_http_request(raw[0..(raw.len() - 2)], 4096, 1024) {
+        .NeedMore => assert true,
+        _ => assert false,
+    }
+    match parse_http_request(raw, 4096, 1024) {
+        .Complete { req, consumed } => {
+            assert consumed == raw.len()
+            assert req.method == "POST"
+            assert req.path == "/clipboard"
+            assert req.query == "x=1"
+            assert std.text.from_utf8(req.body)? == "{\"text\":\"hi\"}"
+        },
+        _ => assert false,
+    }
+    match parse_http_request(raw, 10, 1024) {
+        .HeaderTooLarge => assert true,
+        _ => assert false,
+    }
+    match parse_http_request(raw, 4096, 5) {
+        .PayloadTooLarge => assert true,
+        _ => assert false,
+    }
+}
+
+test "router enforces auth allows public assets and handles CORS preflight" {
+    let auth = rhage.ws_server.auth.TokenAuth.new("secret")
+    let state = ServerState.new()
+
+    // Public health endpoints.
+    match route_request(make_req("GET", "/health", [], ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert std.text.from_utf8(r.body)?.contains("\"ok\":true")
+        },
+        _ => assert false,
+    }
+    match route_request(make_req("GET", "/healthz", [], ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert std.text.from_utf8(r.body)? == "ok\n"
+        },
+        _ => assert false,
+    }
+
+    // Public static assets with both /pulse-* and /rhage-* aliases.
+    match route_request(make_req("GET", "/pulse-viewer.js", [], ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert r.body.len() > 100
+        },
+        _ => assert false,
+    }
+    match route_request(make_req("GET", "/rhage-video-client.js", [], ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert r.body.len() > 1000
+        },
+        _ => assert false,
+    }
+
+    // OPTIONS CORS preflight allowed without auth.
+    match route_request(make_req("OPTIONS", "/wt-info", [], ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 204
+            let wire = std.bytes.Bytes.new()
+            r.encode_into(EncodeOptions {}, mut wire)
+            let txt = std.bytes.Bytes.into_str_lossy(move wire)
+            assert txt.contains("Access-Control-Allow-Origin: *\r\n")
+        },
+        _ => assert false,
+    }
+
+    // Protected route returns 401 without auth.
+    match route_request(make_req("GET", "/stats", [], ""), auth, mut state) {
+        .Respond(r) => assert r.status == 401,
+        _ => assert false,
+    }
+    match route_request(make_req("GET", "/api/stats?token=secret", [], ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            let wire = std.bytes.Bytes.new()
+            r.encode_into(EncodeOptions {}, mut wire)
+            let txt = std.bytes.Bytes.into_str_lossy(move wire)
+            assert txt.contains("Set-Cookie: rhage_token=secret")
+            assert txt.contains("Set-Cookie: pulse_token=secret")
+        },
+        _ => assert false,
+    }
+}
+
+test "router serves clipboard wait wt routes index and ws upgrade" {
+    let auth = rhage.ws_server.auth.TokenAuth.new("tok")
+    let state = ServerState.new()
+    state.last_frame_seq = 42
+    let hdrs: Vec<(str, str)> = [("Authorization", "Bearer tok")]
+
+    match route_request(make_req("GET", "/", hdrs, ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert std.text.from_utf8(r.body)?.contains("<!doctype html>") || std.text.from_utf8(r.body)?.contains("<!DOCTYPE html>")
+        },
+        _ => assert false,
+    }
+
+    match route_request(make_req("POST", "/clipboard", hdrs, "{\"text\":\"hello \\\"world\\\"\"}"), auth, mut state) {
+        .Respond(r) => assert r.status == 200,
+        _ => assert false,
+    }
+    match route_request(make_req("GET", "/api/clipboard", hdrs, ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert std.text.from_utf8(r.body)?.contains("hello \\\"world\\\"")
+        },
+        _ => assert false,
+    }
+    match route_request(make_req("DELETE", "/clipboard", hdrs, ""), auth, mut state) {
+        .Respond(r) => assert r.status == 405,
+        _ => assert false,
+    }
+
+    match route_request(make_req("GET", "/api/wait?since=10", hdrs, ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            let body = std.text.from_utf8(r.body)?
+            assert body.contains("\"seq\":42")
+            assert body.contains("\"changed\":true")
+        },
+        _ => assert false,
+    }
+
+    match route_request(make_req("GET", "/wt-cert-hash", hdrs, ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert std.text.from_utf8(r.body)?.contains("\"disabled\":true")
+        },
+        _ => assert false,
+    }
+    match route_request(make_req("POST", "/wt-punch", hdrs, ""), auth, mut state) {
+        .Respond(r) => assert r.status == 503,
+        _ => assert false,
+    }
+
+    state.wt_enabled = true
+    state.wt_port = 18775
+    state.wt_cert_hash = "abc123"
+    match route_request(make_req("GET", "/wt-info", hdrs, ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert std.text.from_utf8(r.body)?.contains("\"certHash\":\"abc123\"")
+        },
+        _ => assert false,
+    }
+    match route_request(make_req("POST", "/wt-punch", hdrs, ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            assert std.text.from_utf8(r.body)?.contains("\"port\":18775")
+        },
+        _ => assert false,
+    }
+
+    match route_request(make_req("GET", "/ws?token=tok", [], ""), auth, mut state) {
+        .UpgradeWs { set_cookies, .. } => assert set_cookies.len() == 2,
+        _ => assert false,
+    }
+
+    match route_request(make_req("GET", "/api/unknown", hdrs, ""), auth, mut state) {
+        .Respond(r) => assert r.status == 404,
+        _ => assert false,
+    }
+}
+
+test "utf8 bearer header does not panic and sha256 verify handles unequal lengths" {
+    let utf8_hdrs: Vec<(str, str)> = [("Authorization", "ééééé")]
+    assert rhage.ws_server.auth.extract_bearer_token(utf8_hdrs).is_none()
+
+    let emoji_hdrs: Vec<(str, str)> = [("Authorization", "🚀🔥token")]
+    assert rhage.ws_server.auth.extract_bearer_token(emoji_hdrs).is_none()
+
+    let mixed_hdrs: Vec<(str, str)> = [("Authorization", "Bearer🚀tok")]
+    assert rhage.ws_server.auth.extract_bearer_token(mixed_hdrs).is_none()
+
+    let empty_tok: Vec<(str, str)> = [("Authorization", "Bearer   ")]
+    assert rhage.ws_server.auth.extract_bearer_token(empty_tok).is_none()
+
+    let ok_hdrs: Vec<(str, str)> = [("Authorization", "bEaReR  my-secret-é ")]
+    match rhage.ws_server.auth.extract_bearer_token(ok_hdrs) {
+        .Some(t) => assert t == "my-secret-é",
+        .None => assert false,
+    }
+
+    let auth = rhage.ws_server.auth.TokenAuth.new("very-long-secret-token-value-123456")
+    assert auth.verify("very-long-secret-token-value-123456")
+    assert !auth.verify("x")
+    assert !auth.verify("very-long-secret-token-value-123456-extra")
+}
+
+test "http smuggling guards reject transfer-encoding duplicate CL bad header names and bad versions" {
+    let te_req = "POST /clipboard HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    match parse_http_request(te_req, 4096, 1024) {
+        .NotImplemented { .. } => assert true,
+        _ => assert false,
+    }
+
+    let dup_cl = "POST /clipboard HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi"
+    match parse_http_request(dup_cl, 4096, 1024) {
+        .BadRequest { .. } => assert true,
+        _ => assert false,
+    }
+
+    let space_hdr = "GET /health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n"
+    match parse_http_request(space_hdr, 4096, 1024) {
+        .BadRequest { .. } => assert true,
+        _ => assert false,
+    }
+
+    let bare_lf = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\nX-Smuggle: 1\r\n\r\n"
+    match parse_http_request(bare_lf, 4096, 1024) {
+        .BadRequest { .. } => assert true,
+        _ => assert false,
+    }
+
+    let bad_ver = "GET /health HTTP/1.9\r\nHost: 127.0.0.1\r\n\r\n"
+    match parse_http_request(bad_ver, 4096, 1024) {
+        .BadRequest { .. } => assert true,
+        _ => assert false,
+    }
+
+    let multi_conn = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nConnection: upgrade, close\r\n\r\n"
+    match parse_http_request(multi_conn, 4096, 1024) {
+        .Complete { req, .. } => assert req.wants_close(),
+        _ => assert false,
+    }
+
+    let http10_ka = "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: foo, keep-alive\r\n\r\n"
+    match parse_http_request(http10_ka, 4096, 1024) {
+        .Complete { req, .. } => assert !req.wants_close(),
+        _ => assert false,
+    }
+}
+
+test "same-origin CSRF/CSWSH check and wt-cert-hash fallback fields" {
+    assert rhage.ws_server.auth.is_same_origin("http://127.0.0.1:18774", "127.0.0.1:18774")
+    assert rhage.ws_server.auth.is_same_origin("HTTPS://Example.COM:8443", "example.com:8443")
+    assert rhage.ws_server.auth.is_same_origin("http://example.com", "example.com:80")
+    assert rhage.ws_server.auth.is_same_origin("https://example.com", "example.com:443")
+    assert !rhage.ws_server.auth.is_same_origin("http://evil.com", "127.0.0.1:18774")
+    assert !rhage.ws_server.auth.is_same_origin("http://127.0.0.1:18774@evil.com", "127.0.0.1:18774")
+    assert !rhage.ws_server.auth.is_same_origin("null", "127.0.0.1:18774")
+    assert !rhage.ws_server.auth.is_same_origin("éééééééé", "127.0.0.1:18774")
+
+    let auth = rhage.ws_server.auth.TokenAuth.new("secret")
+    let state = ServerState.new()
+    state.wt_enabled = true
+    state.wt_port = 18775
+    state.wt_cert_hash = "hash-b64"
+
+    let cross_cookie_hdrs: Vec<(str, str)> = [
+        ("Host", "127.0.0.1:18774"),
+        ("Origin", "http://evil.example"),
+        ("Cookie", "rhage_token=secret"),
+    ]
+    match route_request(make_req("GET", "/ws", cross_cookie_hdrs, ""), auth, mut state) {
+        .Respond(r) => assert r.status == 403,
+        _ => assert false,
+    }
+    match route_request(make_req("POST", "/clipboard", cross_cookie_hdrs, "{\"text\":\"x\"}"), auth, mut state) {
+        .Respond(r) => assert r.status == 403,
+        _ => assert false,
+    }
+    match route_request(make_req("POST", "/wt-punch", cross_cookie_hdrs, ""), auth, mut state) {
+        .Respond(r) => assert r.status == 403,
+        _ => assert false,
+    }
+
+    let same_cookie_hdrs: Vec<(str, str)> = [
+        ("Host", "127.0.0.1:18774"),
+        ("Origin", "https://127.0.0.1:18774"),
+        ("Cookie", "rhage_token=secret"),
+    ]
+    match route_request(make_req("GET", "/ws", same_cookie_hdrs, ""), auth, mut state) {
+        .UpgradeWs { .. } => assert true,
+        _ => assert false,
+    }
+    match route_request(make_req("POST", "/clipboard", same_cookie_hdrs, "{\"text\":\"ok\"}"), auth, mut state) {
+        .Respond(r) => assert r.status == 200,
+        _ => assert false,
+    }
+
+    let bearer_cross_hdrs: Vec<(str, str)> = [
+        ("Host", "127.0.0.1:18774"),
+        ("Origin", "http://evil.example"),
+        ("Authorization", "Bearer secret"),
+    ]
+    match route_request(make_req("GET", "/ws", bearer_cross_hdrs, ""), auth, mut state) {
+        .UpgradeWs { .. } => assert true,
+        _ => assert false,
+    }
+
+    // Fallback /wt-cert-hash JSON includes hash, certHash, and algorithm.
+    match route_request(make_req("GET", "/wt-cert-hash", bearer_cross_hdrs, ""), auth, mut state) {
+        .Respond(r) => {
+            assert r.status == 200
+            let body = std.text.from_utf8(r.body)?
+            assert body.contains("\"hash\":\"hash-b64\"")
+            assert body.contains("\"certHash\":\"hash-b64\"")
+            assert body.contains("\"algorithm\":\"sha-256\"")
+        },
+        _ => assert false,
+    }
+}

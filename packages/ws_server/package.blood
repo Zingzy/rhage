@@ -1,0 +1,5 @@
+Package {
+    name: "rhage_ws_server"
+    version: "0.1.0"
+    caps: [.Net, .Random, .Clock, .Env, .Stdio]
+}

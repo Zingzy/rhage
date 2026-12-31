@@ -1,0 +1,636 @@
+/// Sans-I/O RFC 6455 WebSocket server state machine (zero host capabilities).
+namespace rhage.ws_server.ws
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const OP_CONT: u8 = 0
+pub const OP_TEXT: u8 = 1
+pub const OP_BINARY: u8 = 2
+pub const OP_CLOSE: u8 = 8
+pub const OP_PING: u8 = 9
+pub const OP_PONG: u8 = 10
+
+pub const MAX_CONTROL_PAYLOAD: u64 = 125
+
+pub const CLOSE_NORMAL: u16 = 1000
+pub const CLOSE_GOING_AWAY: u16 = 1001
+pub const CLOSE_PROTOCOL_ERROR: u16 = 1002
+pub const CLOSE_UNSUPPORTED_DATA: u16 = 1003
+pub const CLOSE_NO_STATUS: u16 = 1005
+pub const CLOSE_INVALID_DATA: u16 = 1007
+pub const CLOSE_POLICY: u16 = 1008
+pub const CLOSE_TOO_BIG: u16 = 1009
+pub const CLOSE_INTERNAL: u16 = 1011
+
+@derive(Copy, Eq, Show)
+pub enum WsPhase {
+    Handshaking
+    Open
+    Closing
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum WsErrorKind {
+    BadUpgrade
+    ReservedBits
+    UnknownOpcode
+    UnmaskedClientFrame
+    MaskedServerFrame
+    FragmentedControl
+    ControlTooLarge
+    NonMinimalLength
+    UnexpectedContinuation
+    InterleavedDataFrame
+    InvalidUtf8
+    FrameTooLarge
+    MessageTooLarge
+    InvalidCloseCode
+    InvalidCloseLength
+    InvalidState
+}
+
+@derive(Eq, Show)
+pub struct WsError {
+    pub kind: WsErrorKind
+    pub detail: str
+}
+
+pub fn WsError.new(kind: WsErrorKind, detail: str) -> WsError {
+    WsError { kind: kind, detail: detail.clone() }
+}
+
+pub fn WsError.close_code(err: WsError) -> u16 {
+    match err.kind {
+        .InvalidUtf8 => CLOSE_INVALID_DATA,
+        .FrameTooLarge | .MessageTooLarge => CLOSE_TOO_BIG,
+        _ => CLOSE_PROTOCOL_ERROR,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WsConfig {
+    pub max_frame_bytes: u64 = 16_777_216
+    pub max_message_bytes: u64 = 33_554_432
+    pub auto_pong: bool = true
+}
+
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub masked: bool
+    pub mask: [u8; 4]
+    pub payload: Vec<u8>
+}
+
+pub enum DecodeStep {
+    NeedMore
+    Frame { frame: WsFrame, consumed: u64 }
+}
+
+@derive(Eq, Show)
+pub enum WsEvent {
+    Text(str)
+    Binary(Vec<u8>)
+    Ping(Vec<u8>)
+    Pong(Vec<u8>)
+    Close { code: u16, reason: str }
+}
+
+pub struct WsServer {
+    pub phase: WsPhase
+    pub config: WsConfig
+    pub inbox: std.bytes.Bytes
+    pub outbox: std.bytes.Bytes
+    priv frag_active: bool
+    priv frag_is_text: bool
+    priv frag_buf: std.bytes.Bytes
+    pub close_code: Option<u16>
+    pub close_reason: str
+}
+
+pub fn is_valid_close_code(code: u16) -> bool {
+    if (code >= 1000 && code <= 1003) {
+        true
+    } else if (code >= 1007 && code <= 1011) {
+        true
+    } else if (code >= 3000 && code <= 4999) {
+        true
+    } else {
+        false
+    }
+}
+
+priv fn is_known_opcode(opcode: u8) -> bool {
+    opcode == OP_CONT || opcode == OP_TEXT || opcode == OP_BINARY || opcode == OP_CLOSE || opcode == OP_PING || opcode == OP_PONG
+}
+
+priv fn header_lookup(headers: [(str, str)], name: str) -> Option<str> {
+    for pair in headers {
+        if std.text.eq_ignore_ascii_case(pair.0, name) {
+            return .Some(pair.1.trim())
+        }
+    }
+    .None
+}
+
+priv fn header_contains_token(headers: [(str, str)], name: str, token: str) -> bool {
+    for pair in headers {
+        if std.text.eq_ignore_ascii_case(pair.0, name) {
+            let parts = pair.1.split(",")
+            for part in parts {
+                if std.text.eq_ignore_ascii_case(part.trim(), token) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` header value from `Sec-WebSocket-Key`.
+pub fn compute_accept_key(client_key: str) -> str {
+    let trimmed = client_key.trim()
+    let combined = "$trimmed$WS_GUID"
+    let digest: [u8; 20] = std.crypto.sha1(combined)
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// Validates HTTP upgrade request headers and returns the computed `Sec-WebSocket-Accept`.
+pub fn validate_upgrade_headers(method: str, headers: [(str, str)]) -> str fails { WsError } {
+    if !std.text.eq_ignore_ascii_case(method, "GET") {
+        fail WsError.new(.BadUpgrade, "websocket upgrade requires GET")
+    }
+    if !header_contains_token(headers, "Connection", "upgrade") {
+        fail WsError.new(.BadUpgrade, "missing Connection: Upgrade")
+    }
+    let upgrade_val = header_lookup(headers, "Upgrade") ?? ""
+    if !std.text.eq_ignore_ascii_case(upgrade_val, "websocket") {
+        fail WsError.new(.BadUpgrade, "missing Upgrade: websocket")
+    }
+    let version_val = header_lookup(headers, "Sec-WebSocket-Version") ?? ""
+    if version_val != "13" {
+        fail WsError.new(.BadUpgrade, "Sec-WebSocket-Version must be 13")
+    }
+    let .Some(key_val) = header_lookup(headers, "Sec-WebSocket-Key") else {
+        fail WsError.new(.BadUpgrade, "missing Sec-WebSocket-Key")
+    }
+    if key_val.is_empty() {
+        fail WsError.new(.BadUpgrade, "empty Sec-WebSocket-Key")
+    }
+    let decoded = try {
+        std.enc.base64_decode_vec(key_val, .Standard)?
+    } catch {
+        std.Malformed { at: _ } => fail WsError.new(.BadUpgrade, "invalid base64 Sec-WebSocket-Key"),
+    }
+    if decoded.len() != 16 {
+        fail WsError.new(.BadUpgrade, "Sec-WebSocket-Key must decode to 16 bytes")
+    }
+    compute_accept_key(key_val)
+}
+
+/// Builds the raw HTTP/1.1 101 Switching Protocols response bytes.
+pub fn build_upgrade_response(accept_key: str, protocol: Option<str>, set_cookies: [str]) -> str {
+    let out = std.text.Builder.with_capacity(256)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: ")
+    out.push_str(accept_key)
+    out.push_str("\r\n")
+    if protocol is .Some(proto) {
+        if !proto.is_empty() {
+            out.push_str("Sec-WebSocket-Protocol: ")
+            out.push_str(proto)
+            out.push_str("\r\n")
+        }
+    }
+    for cookie in set_cookies {
+        out.push_str("Set-Cookie: ")
+        out.push_str(cookie)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    std.text.Builder.finish(move out)
+}
+
+priv fn push_frame_header(opcode: u8, fin: bool, masked: bool, mask: [u8; 4], payload_len: u64, mut out: std.bytes.Bytes) {
+    let b0: u8 = if fin { 0x80 | (opcode & 0x0f) } else { opcode & 0x0f }
+    out.push_byte(b0)
+    let mask_bit: u8 = if masked { 0x80 } else { 0 }
+    if payload_len <= 125 {
+        out.push_byte(mask_bit | payload_len.to_u8())
+    } else if payload_len <= 65535 {
+        out.push_byte(mask_bit | 126)
+        out.push_u16_be(payload_len.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127)
+        out.push_u64_be(payload_len)
+    }
+    if masked {
+        out.push_bytes(mask)
+    }
+}
+
+/// Encodes an unmasked server-to-client RFC 6455 frame into `out`.
+pub fn encode_frame_into(opcode: u8, fin: bool, payload: [u8], mut out: std.bytes.Bytes) {
+    let zero_mask: [u8; 4] = [0, 0, 0, 0]
+    push_frame_header(opcode, fin, false, zero_mask, payload.len(), mut out)
+    out.push_bytes(payload)
+}
+
+/// Encodes a masked client-to-server RFC 6455 frame into `out`.
+pub fn encode_masked_frame_into(opcode: u8, fin: bool, mask: [u8; 4], payload: [u8], mut out: std.bytes.Bytes) {
+    push_frame_header(opcode, fin, true, mask, payload.len(), mut out)
+    for i in 0..payload.len() {
+        out.push_byte(payload[i] ^ mask[i & 3])
+    }
+}
+
+pub fn encode_text_into(text: str, mut out: std.bytes.Bytes) {
+    encode_frame_into(OP_TEXT, true, text, mut out)
+}
+
+pub fn encode_binary_into(data: [u8], mut out: std.bytes.Bytes) {
+    encode_frame_into(OP_BINARY, true, data, mut out)
+}
+
+pub fn encode_ping_into(data: [u8], mut out: std.bytes.Bytes) fails { WsError } {
+    if data.len() > MAX_CONTROL_PAYLOAD {
+        fail WsError.new(.ControlTooLarge, "ping payload exceeds 125 bytes")
+    }
+    encode_frame_into(OP_PING, true, data, mut out)
+}
+
+pub fn encode_pong_into(data: [u8], mut out: std.bytes.Bytes) fails { WsError } {
+    if data.len() > MAX_CONTROL_PAYLOAD {
+        fail WsError.new(.ControlTooLarge, "pong payload exceeds 125 bytes")
+    }
+    encode_frame_into(OP_PONG, true, data, mut out)
+}
+
+pub fn encode_close_into(code: u16, reason: str, mut out: std.bytes.Bytes) fails { WsError } {
+    if !is_valid_close_code(code) {
+        fail WsError.new(.InvalidCloseCode, "invalid close status code")
+    }
+    if 2 + reason.len() > MAX_CONTROL_PAYLOAD {
+        fail WsError.new(.ControlTooLarge, "close frame payload exceeds 125 bytes")
+    }
+    let payload = std.bytes.Bytes.with_capacity(2 + reason.len())
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    encode_frame_into(OP_CLOSE, true, payload, mut out)
+}
+
+priv fn decode_frame_internal(data: [u8], max_frame_bytes: u64, require_mask: bool) -> DecodeStep fails { WsError } {
+    let total = data.len()
+    if total < 2 {
+        return .NeedMore
+    }
+    let b0 = data[0]
+    let b1 = data[1]
+    if (b0 & 0x70) != 0 {
+        fail WsError.new(.ReservedBits, "non-zero RSV bits")
+    }
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0f
+    if !is_known_opcode(opcode) {
+        fail WsError.new(.UnknownOpcode, "unknown websocket opcode")
+    }
+    let masked = (b1 & 0x80) != 0
+    if require_mask && !masked {
+        fail WsError.new(.UnmaskedClientFrame, "client frame must be masked")
+    }
+    if !require_mask && masked {
+        fail WsError.new(.MaskedServerFrame, "server frame must be unmasked")
+    }
+    let is_control = opcode >= 8
+    if is_control && !fin {
+        fail WsError.new(.FragmentedControl, "control frame must not be fragmented")
+    }
+
+    let len7 = (b1 & 0x7f).to_u64()
+    let (payload_len, hdr_end): (u64, u64) = if len7 <= 125 {
+        (len7, 2)
+    } else if len7 == 126 {
+        if is_control {
+            fail WsError.new(.ControlTooLarge, "control frame uses extended length")
+        }
+        if total < 4 {
+            return .NeedMore
+        }
+        let n = (data[2].to_u64() << 8) | data[3].to_u64()
+        if n < 126 {
+            fail WsError.new(.NonMinimalLength, "16-bit length must be >= 126")
+        }
+        (n, 4)
+    } else {
+        if is_control {
+            fail WsError.new(.ControlTooLarge, "control frame uses extended length")
+        }
+        if total < 10 {
+            return .NeedMore
+        }
+        if (data[2] & 0x80) != 0 {
+            fail WsError.new(.FrameTooLarge, "64-bit length has MSB set")
+        }
+        let n = (data[2].to_u64() << 56)
+            | (data[3].to_u64() << 48)
+            | (data[4].to_u64() << 40)
+            | (data[5].to_u64() << 32)
+            | (data[6].to_u64() << 24)
+            | (data[7].to_u64() << 16)
+            | (data[8].to_u64() << 8)
+            | data[9].to_u64()
+        if n <= 65535 {
+            fail WsError.new(.NonMinimalLength, "64-bit length must be > 65535")
+        }
+        (n, 10)
+    }
+
+    if is_control && payload_len > MAX_CONTROL_PAYLOAD {
+        fail WsError.new(.ControlTooLarge, "control frame payload exceeds 125 bytes")
+    }
+    if payload_len > max_frame_bytes {
+        fail WsError.new(.FrameTooLarge, "frame payload exceeds limit")
+    }
+
+    let mask_bytes: u64 = if masked { 4 } else { 0 }
+    if total < hdr_end + mask_bytes {
+        return .NeedMore
+    }
+    let payload_start = hdr_end + mask_bytes
+    if total - payload_start < payload_len {
+        return .NeedMore
+    }
+    let mask: [u8; 4] = if masked {
+        [data[hdr_end], data[hdr_end + 1], data[hdr_end + 2], data[hdr_end + 3]]
+    } else {
+        [0, 0, 0, 0]
+    }
+
+    let out = std.bytes.Bytes.with_capacity(payload_len)
+    if masked {
+        for i in 0..payload_len {
+            out.push_byte(data[payload_start + i] ^ mask[i & 3])
+        }
+    } else {
+        out.push_bytes(data[payload_start..(payload_start + payload_len)])
+    }
+    .Frame {
+        frame: WsFrame {
+            fin: fin,
+            opcode: opcode,
+            masked: masked,
+            mask: mask,
+            payload: std.bytes.Bytes.into_vec(move out),
+        },
+        consumed: payload_start + payload_len,
+    }
+}
+
+/// Decodes a masked client-to-server RFC 6455 frame.
+pub fn decode_client_frame(data: [u8], max_frame_bytes: u64) -> DecodeStep fails { WsError } {
+    decode_frame_internal(data, max_frame_bytes, true)?
+}
+
+/// Decodes an unmasked server-to-client RFC 6455 frame.
+pub fn decode_server_frame(data: [u8], max_frame_bytes: u64) -> DecodeStep fails { WsError } {
+    decode_frame_internal(data, max_frame_bytes, false)?
+}
+
+pub fn WsServer.new(config: WsConfig) -> WsServer {
+    WsServer {
+        phase: .Handshaking,
+        config: config,
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        frag_active: false,
+        frag_is_text: false,
+        frag_buf: std.bytes.Bytes.new(),
+        close_code: .None,
+        close_reason: "",
+    }
+}
+
+pub fn WsServer.accept_handshake(
+    mut s: WsServer,
+    method: str,
+    headers: [(str, str)],
+    protocol: Option<str>,
+    set_cookies: [str],
+) -> str fails { WsError } {
+    if !(s.phase is .Handshaking) {
+        fail WsError.new(.InvalidState, "handshake already completed")
+    }
+    let accept_key = validate_upgrade_headers(method, headers)?
+    let response = build_upgrade_response(accept_key, protocol, set_cookies)
+    s.outbox.push_str(response)
+    s.phase = .Open
+    accept_key
+}
+
+pub fn WsServer.has_tx(s: WsServer) -> bool {
+    !s.outbox.is_empty()
+}
+
+pub fn WsServer.tx_view(s: WsServer) -> [u8] from { s } {
+    s.outbox.view_of()
+}
+
+pub fn WsServer.consume_tx(mut s: WsServer, n: u64) {
+    s.outbox.consume(n)
+}
+
+pub fn WsServer.take_tx(mut s: WsServer) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.outbox.len())
+    out.push_bytes(s.outbox)
+    s.outbox.clear()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn WsServer.send_text(mut s: WsServer, text: str) fails { WsError } {
+    if !(s.phase is .Open) {
+        fail WsError.new(.InvalidState, "websocket not open")
+    }
+    encode_text_into(text, mut s.outbox)
+}
+
+pub fn WsServer.send_binary(mut s: WsServer, data: [u8]) fails { WsError } {
+    if !(s.phase is .Open) {
+        fail WsError.new(.InvalidState, "websocket not open")
+    }
+    encode_binary_into(data, mut s.outbox)
+}
+
+pub fn WsServer.send_ping(mut s: WsServer, data: [u8]) fails { WsError } {
+    if !(s.phase is .Open) {
+        fail WsError.new(.InvalidState, "websocket not open")
+    }
+    encode_ping_into(data, mut s.outbox)?
+}
+
+pub fn WsServer.send_pong(mut s: WsServer, data: [u8]) fails { WsError } {
+    if !(s.phase is .Open) {
+        fail WsError.new(.InvalidState, "websocket not open")
+    }
+    encode_pong_into(data, mut s.outbox)?
+}
+
+pub fn WsServer.send_close(mut s: WsServer, code: u16, reason: str) fails { WsError } {
+    match s.phase {
+        .Handshaking => fail WsError.new(.InvalidState, "cannot send close before handshake completes"),
+        .Closing | .Closed => return,
+        .Open => {
+            encode_close_into(code, reason, mut s.outbox)?
+            s.close_code = .Some(code)
+            s.close_reason = reason.clone()
+            s.phase = .Closing
+        },
+    }
+}
+
+pub fn WsServer.send_protocol_close(mut s: WsServer, err: WsError) {
+    if s.phase is .Closed {
+        return
+    }
+    let code = err.close_code()
+    let reason = if err.detail.len() <= 123 { err.detail.clone() } else { "protocol error" }
+    let encoded = try {
+        encode_close_into(code, reason, mut s.outbox)?
+        true
+    } catch {
+        WsError { .. } => false,
+    }
+    if !encoded {
+        s.outbox.push_bytes([0x88, 0x02, (CLOSE_PROTOCOL_ERROR >> 8).to_u8(), (CLOSE_PROTOCOL_ERROR & 0xff).to_u8()])
+    }
+    s.close_code = .Some(code)
+    s.close_reason = reason
+    s.phase = .Closed
+}
+
+priv fn validate_text_utf8(bytes: [u8]) -> str fails { WsError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at: _ } => fail WsError.new(.InvalidUtf8, "invalid UTF-8 in text frame"),
+    }
+}
+
+priv fn handle_close_frame(mut s: WsServer, payload: Vec<u8>, mut events: Vec<WsEvent>) fails { WsError } {
+    let plen = payload.len()
+    let (code, reason): (u16, str) = if plen == 0 {
+        (CLOSE_NO_STATUS, "")
+    } else if plen == 1 {
+        fail WsError.new(.InvalidCloseLength, "close frame payload length cannot be 1")
+    } else {
+        let c = (payload[0].to_u16() << 8) | payload[1].to_u16()
+        if !is_valid_close_code(c) {
+            fail WsError.new(.InvalidCloseCode, "invalid close status code from client")
+        }
+        let r = validate_text_utf8(payload.view_of()[2..plen])?
+        (c, r)
+    }
+    s.close_code = .Some(code)
+    s.close_reason = reason.clone()
+    if s.phase is .Open {
+        let echo_code = if code == CLOSE_NO_STATUS { CLOSE_NORMAL } else { code }
+        encode_close_into(echo_code, reason, mut s.outbox)?
+    }
+    s.phase = .Closed
+    events.push(.Close { code: code, reason: reason })
+}
+
+priv fn handle_frame(mut s: WsServer, frame: WsFrame, mut events: Vec<WsEvent>) fails { WsError } {
+    if frame.opcode == OP_PING {
+        if s.config.auto_pong && (s.phase is .Open) {
+            encode_pong_into(frame.payload, mut s.outbox)?
+        }
+        events.push(.Ping(frame.payload.clone()))
+        return
+    }
+    if frame.opcode == OP_PONG {
+        events.push(.Pong(frame.payload.clone()))
+        return
+    }
+    if frame.opcode == OP_CLOSE {
+        handle_close_frame(mut s, frame.payload, mut events)?
+        return
+    }
+
+    if frame.opcode == OP_CONT {
+        if !s.frag_active {
+            fail WsError.new(.UnexpectedContinuation, "unexpected continuation frame")
+        }
+        if s.frag_buf.len() + frame.payload.len() > s.config.max_message_bytes {
+            fail WsError.new(.MessageTooLarge, "fragmented message exceeds limit")
+        }
+        s.frag_buf.push_bytes(frame.payload)
+        if frame.fin {
+            s.frag_active = false
+            let msg_bytes = std.mem.take(mut s.frag_buf)
+            if s.frag_is_text {
+                let text = validate_text_utf8(msg_bytes)?
+                events.push(.Text(text))
+            } else {
+                events.push(.Binary(std.bytes.Bytes.into_vec(move msg_bytes)))
+            }
+        }
+        return
+    }
+
+    if s.frag_active {
+        fail WsError.new(.InterleavedDataFrame, "data frame interleaved inside fragmented message")
+    }
+    if frame.payload.len() > s.config.max_message_bytes {
+        fail WsError.new(.MessageTooLarge, "message exceeds limit")
+    }
+    let is_text = frame.opcode == OP_TEXT
+    if frame.fin {
+        if is_text {
+            let text = validate_text_utf8(frame.payload)?
+            events.push(.Text(text))
+        } else {
+            events.push(.Binary(frame.payload.clone()))
+        }
+    } else {
+        s.frag_active = true
+        s.frag_is_text = is_text
+        s.frag_buf.clear()
+        s.frag_buf.push_bytes(frame.payload)
+    }
+}
+
+/// Feeds raw socket bytes into the WebSocket server state machine and appends decoded events.
+pub fn WsServer.receive(mut s: WsServer, data: [u8], mut events: Vec<WsEvent>) fails { WsError } {
+    if (s.phase is .Handshaking) || (s.phase is .Closed) {
+        fail WsError.new(.InvalidState, "cannot receive frames in current state")
+    }
+    s.inbox.push_bytes(data)
+    let consumed_res: Result<u64, WsError> = try {
+        let consumed = loop (offset: u64 = 0) {
+            if s.phase is .Closed {
+                break offset
+            }
+            let step = decode_client_frame(s.inbox.view_range(offset, s.inbox.len()), s.config.max_frame_bytes)?
+            match step {
+                .NeedMore => break offset,
+                .Frame { frame, consumed } => {
+                    handle_frame(mut s, frame, mut events)?
+                    continue(offset + consumed)
+                },
+            }
+        }
+        .Ok(consumed)
+    } catch {
+        err => .Err(err),
+    }
+    match consumed_res {
+        .Ok(consumed) => s.inbox.consume(consumed),
+        .Err(err) => {
+            s.inbox.clear()
+            fail err
+        },
+    }
+}

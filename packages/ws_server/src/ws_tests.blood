@@ -1,0 +1,358 @@
+namespace rhage.ws_server.ws
+
+priv fn test_mask() -> [u8; 4] {
+    [0x37, 0xfa, 0x21, 0x3d]
+}
+
+priv fn open_test_server(cfg: WsConfig) -> WsServer {
+    let srv = WsServer.new(cfg)
+    let hdrs: Vec<(str, str)> = [
+        ("Host", "127.0.0.1:8080"),
+        ("Upgrade", "websocket"),
+        ("Connection", "keep-alive, Upgrade"),
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("Sec-WebSocket-Version", "13"),
+    ]
+    let _ = srv.accept_handshake("GET", hdrs, .None, []) ?? ""
+    let _ = srv.take_tx()
+    srv
+}
+
+test "rfc6455 accept key matches spec vector" {
+    let accept = compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let accept_padded = compute_accept_key("  dGhlIHNhbXBsZSBub25jZQ==  ")
+    assert accept_padded == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "upgrade handshake validates headers and writes 101 response" {
+    let srv = WsServer.new(WsConfig {})
+    let hdrs: Vec<(str, str)> = [
+        ("Host", "localhost"),
+        ("Upgrade", "WebSocket"),
+        ("Connection", "keep-alive, upgrade"),
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("Sec-WebSocket-Version", "13"),
+    ]
+    let cookies: Vec<str> = ["rhage_token=abc; Path=/; HttpOnly; SameSite=Lax"]
+    let key = srv.accept_handshake("GET", hdrs, .Some("pulse-v8"), cookies)?
+    assert key == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert srv.phase is .Open
+    let resp = std.text.from_utf8(srv.take_tx())?
+    assert resp.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert resp.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert resp.contains("Sec-WebSocket-Protocol: pulse-v8\r\n")
+    assert resp.contains("Set-Cookie: rhage_token=abc; Path=/; HttpOnly; SameSite=Lax\r\n")
+    assert resp.ends_with("\r\n\r\n")
+}
+
+test "upgrade handshake rejects bad method version and missing key" {
+    let ok_hdrs: Vec<(str, str)> = [
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("Sec-WebSocket-Version", "13"),
+    ]
+    let post_bad = try {
+        let _ = validate_upgrade_headers("POST", ok_hdrs)?
+        false
+    } catch {
+        WsError { kind: .BadUpgrade, .. } => true,
+        WsError { .. } => false,
+    }
+    assert post_bad
+
+    let bad_ver: Vec<(str, str)> = [
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("Sec-WebSocket-Version", "12"),
+    ]
+    let ver_bad = try {
+        let _ = validate_upgrade_headers("GET", bad_ver)?
+        false
+    } catch {
+        WsError { kind: .BadUpgrade, .. } => true,
+        WsError { .. } => false,
+    }
+    assert ver_bad
+
+    let bad_key: Vec<(str, str)> = [
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Key", "AAAA"),
+        ("Sec-WebSocket-Version", "13"),
+    ]
+    let key_bad = try {
+        let _ = validate_upgrade_headers("GET", bad_key)?
+        false
+    } catch {
+        WsError { kind: .BadUpgrade, .. } => true,
+        WsError { .. } => false,
+    }
+    assert key_bad
+}
+
+test "client frame masking unmasking text and binary round trip" {
+    let srv = open_test_server(WsConfig {})
+    let wire = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_TEXT, true, test_mask(), "hello rhage", mut wire)
+    let bin_payload: Vec<u8> = [0x06, 0x00, 0x01, 0xfe, 0xff]
+    encode_masked_frame_into(OP_BINARY, true, [0xde, 0xad, 0xbe, 0xef], bin_payload, mut wire)
+
+    let events: Vec<WsEvent> = []
+    // Feed in two partial chunks to verify incremental inbox buffering.
+    let split = 7
+    srv.receive(wire.view_range(0, split), mut events)?
+    assert events.is_empty()
+    srv.receive(wire.view_range(split, wire.len()), mut events)?
+    assert events.len() == 2
+    assert events[0] == .Text("hello rhage")
+    assert events[1] == .Binary(bin_payload)
+
+    srv.send_text("server-reply")?
+    let out = srv.take_tx()
+    match decode_server_frame(out, 1024)? {
+        .Frame { frame, consumed } => {
+            assert consumed == out.len()
+            assert !frame.masked
+            assert frame.opcode == OP_TEXT
+            assert std.text.from_utf8(frame.payload)? == "server-reply"
+        },
+        .NeedMore => assert false,
+    }
+}
+
+test "extended 16-bit and 64-bit frame payloads round trip" {
+    let payload = std.bytes.Bytes.with_capacity(300)
+    for i in 0..300 {
+        payload.push_byte((i % 251).to_u8())
+    }
+    let wire = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_BINARY, true, test_mask(), payload, mut wire)
+    assert wire.byte(1) == (0x80 | 126)
+    match decode_client_frame(wire, 1024)? {
+        .Frame { frame, consumed } => {
+            assert consumed == wire.len()
+            assert frame.opcode == OP_BINARY
+            assert std.bytes.eq(frame.payload, payload)
+        },
+        .NeedMore => assert false,
+    }
+    let large = std.bytes.Bytes.zeroed(70_000)
+    let large_wire = std.bytes.Bytes.new()
+    encode_binary_into(large, mut large_wire)
+    assert large_wire.byte(1) == 127
+    match decode_server_frame(large_wire, 100_000)? {
+        .Frame { frame, consumed } => {
+            assert consumed == large_wire.len()
+            assert frame.payload.len() == 70_000
+        },
+        .NeedMore => assert false,
+    }
+}
+
+test "fragmented text message reassembly allows interleaved ping" {
+    let srv = open_test_server(WsConfig {})
+    let wire = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_TEXT, false, test_mask(), "hel", mut wire)
+    encode_masked_frame_into(OP_PING, true, [1, 2, 3, 4], "beat", mut wire)
+    encode_masked_frame_into(OP_CONT, false, [5, 6, 7, 8], "lo ", mut wire)
+    encode_masked_frame_into(OP_CONT, true, [9, 10, 11, 12], "world", mut wire)
+
+    let events: Vec<WsEvent> = []
+    srv.receive(wire, mut events)?
+    assert events.len() == 2
+    assert events[0] == .Ping(std.bytes.of_str("beat"))
+    assert events[1] == .Text("hello world")
+
+    let tx = srv.take_tx()
+    match decode_server_frame(tx, 1024)? {
+        .Frame { frame, consumed } => {
+            assert consumed == tx.len()
+            assert frame.opcode == OP_PONG
+            assert !frame.masked
+            assert std.text.from_utf8(frame.payload)? == "beat"
+        },
+        .NeedMore => assert false,
+    }
+}
+
+test "close handshake echoes status code and transitions closed" {
+    let srv = open_test_server(WsConfig {})
+    let close_payload = std.bytes.Bytes.new()
+    close_payload.push_u16_be(CLOSE_NORMAL)
+    close_payload.push_str("bye")
+    let wire = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_CLOSE, true, test_mask(), close_payload, mut wire)
+
+    let events: Vec<WsEvent> = []
+    srv.receive(wire, mut events)?
+    assert srv.phase is .Closed
+    assert events.len() == 1
+    assert events[0] == .Close { code: CLOSE_NORMAL, reason: "bye" }
+
+    let tx = srv.take_tx()
+    match decode_server_frame(tx, 1024)? {
+        .Frame { frame, .. } => {
+            assert frame.opcode == OP_CLOSE
+            let code = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+            assert code == CLOSE_NORMAL
+            assert std.text.from_utf8_slice(frame.payload.view_of()[2..frame.payload.len()])? == "bye"
+        },
+        .NeedMore => assert false,
+    }
+}
+
+test "malformed frames are rejected with specific errors" {
+    let srv = open_test_server(WsConfig { max_frame_bytes: 64, max_message_bytes: 100, auto_pong: true })
+
+    // Unmasked client frame.
+    let unmasked: Vec<u8> = [0x81, 0x02, 'h', 'i']
+    let unmasked_err = try {
+        let _ = decode_client_frame(unmasked, 1024)?
+        false
+    } catch {
+        WsError { kind: .UnmaskedClientFrame, .. } => true,
+        WsError { .. } => false,
+    }
+    assert unmasked_err
+
+    // Non-zero RSV1 bit.
+    let rsv: Vec<u8> = [0xc1, 0x80, 0, 0, 0, 0]
+    let rsv_err = try {
+        let _ = decode_client_frame(rsv, 1024)?
+        false
+    } catch {
+        WsError { kind: .ReservedBits, .. } => true,
+        WsError { .. } => false,
+    }
+    assert rsv_err
+
+    // Fragmented control frame (ping with FIN=0).
+    let frag_ctrl = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_PING, false, test_mask(), "x", mut frag_ctrl)
+    let frag_ctrl_err = try {
+        let _ = decode_client_frame(frag_ctrl, 1024)?
+        false
+    } catch {
+        WsError { kind: .FragmentedControl, .. } => true,
+        WsError { .. } => false,
+    }
+    assert frag_ctrl_err
+
+    // Control frame payload > 125 bytes.
+    let big_ctrl = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_PING, true, test_mask(), std.bytes.Bytes.zeroed(126), mut big_ctrl)
+    let big_ctrl_err = try {
+        let _ = decode_client_frame(big_ctrl, 1024)?
+        false
+    } catch {
+        WsError { kind: .ControlTooLarge, .. } => true,
+        WsError { .. } => false,
+    }
+    assert big_ctrl_err
+
+    // Oversized frame exceeding max_frame_bytes.
+    let big_data = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_BINARY, true, test_mask(), std.bytes.Bytes.zeroed(65), mut big_data)
+    let events: Vec<WsEvent> = []
+    let too_big_err = try {
+        srv.receive(big_data, mut events)?
+        false
+    } catch {
+        WsError { kind: .FrameTooLarge, .. } => true,
+        WsError { .. } => false,
+    }
+    assert too_big_err
+
+    // Unexpected continuation frame.
+    let srv_cont = open_test_server(WsConfig {})
+    let cont_wire = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_CONT, true, test_mask(), "oops", mut cont_wire)
+    let cont_err = try {
+        srv_cont.receive(cont_wire, mut events)?
+        false
+    } catch {
+        WsError { kind: .UnexpectedContinuation, .. } => true,
+        WsError { .. } => false,
+    }
+    assert cont_err
+
+    // Interleaved data frame inside active fragmentation.
+    let srv_inter = open_test_server(WsConfig {})
+    let interleaved = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_TEXT, false, test_mask(), "a", mut interleaved)
+    encode_masked_frame_into(OP_TEXT, true, test_mask(), "b", mut interleaved)
+    let inter_err = try {
+        srv_inter.receive(interleaved, mut events)?
+        false
+    } catch {
+        WsError { kind: .InterleavedDataFrame, .. } => true,
+        WsError { .. } => false,
+    }
+    assert inter_err
+
+    // Invalid UTF-8 in text frame.
+    let srv2 = open_test_server(WsConfig {})
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    let bad_utf8_wire = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_TEXT, true, test_mask(), bad_utf8, mut bad_utf8_wire)
+    let utf8_err = try {
+        srv2.receive(bad_utf8_wire, mut events)?
+        false
+    } catch {
+        WsError { kind: .InvalidUtf8, .. } => true,
+        WsError { .. } => false,
+    }
+    assert utf8_err
+
+    // Invalid close code 1005 sent on wire.
+    let srv3 = open_test_server(WsConfig {})
+    let bad_close = std.bytes.Bytes.new()
+    bad_close.push_u16_be(1005)
+    let bad_close_wire = std.bytes.Bytes.new()
+    encode_masked_frame_into(OP_CLOSE, true, test_mask(), bad_close, mut bad_close_wire)
+    let close_err = try {
+        srv3.receive(bad_close_wire, mut events)?
+        false
+    } catch {
+        WsError { kind: .InvalidCloseCode, .. } => true,
+        WsError { .. } => false,
+    }
+    assert close_err
+
+    // Non-minimal 16-bit length encoding.
+    let non_min: Vec<u8> = [0x82, 0xfe, 0x00, 0x05, 0, 0, 0, 0, 1, 2, 3, 4, 5]
+    let nm_err = try {
+        let _ = decode_client_frame(non_min, 1024)?
+        false
+    } catch {
+        WsError { kind: .NonMinimalLength, .. } => true,
+        WsError { .. } => false,
+    }
+    assert nm_err
+}
+
+test "send_close rejects handshaking and suppresses duplicate close frames" {
+    let hs = WsServer.new(WsConfig {})
+    let hs_err = try {
+        hs.send_close(CLOSE_NORMAL, "too early")?
+        false
+    } catch {
+        WsError { kind: .InvalidState, .. } => true,
+        WsError { .. } => false,
+    }
+    assert hs_err
+
+    let srv = open_test_server(WsConfig {})
+    srv.send_close(CLOSE_NORMAL, "bye")?
+    assert srv.phase is .Closing
+    let first_tx = srv.take_tx()
+    assert !first_tx.is_empty()
+
+    // Second send_close in .Closing must be a no-op (no duplicate Close frame).
+    srv.send_close(CLOSE_NORMAL, "again")?
+    assert srv.phase is .Closing
+    assert !srv.has_tx()
+}

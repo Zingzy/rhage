@@ -50,11 +50,11 @@ Glass-to-glass latency comes from the 80-bit visual barcode rendered into the to
 
 ## Chroma fidelity: 4:2:0 vs 4:4:4
 
-Both halves below were decoded directly from live `0x06` Annex-B IDR keyframes emitted by `bin/rhage serve --demo` at `1280x720 @ 60 fps` (left: `--codec h264 --chroma 420`, `avc1.640028`, `yuvj420p`; right: `--codec hevc --chroma 444`, `hvc1.4.10.L120.90`, `yuv444p`), then zoomed 6x with nearest-neighbor scaling:
+Both halves below were captured live from a real Linux VM X11 desktop (Ubuntu 22.04, `Xvfb :99` at `1280x720`, Openbox, two `xterm` windows showing JetBrains Mono Blood code, `git diff`, and `rhage doctor`) streamed through `rhage serve --display :99` (`backend=linux-x11-x264`, `12000 kbps`) and decoded from raw `0x06` Annex-B H.264 streams with `ffmpeg` (`ffprobe` left: `--chroma 420`, `h264`, `High`, `yuvj420p`, `avc1.640028`; right: `--chroma 444`, `h264`, `High 4:4:4 Predictive`, `yuvj444p`, `avc1.F40028`), then zoomed 4x with nearest-neighbor scaling:
 
 ![4:2:0 vs 4:4:4 chroma comparison](assets/chroma-420-vs-444.png)
 
-In `4:2:0`, 1px alternating magenta and green columns lose their odd-column chroma and leave a green halo on the border, while the top pixel row of syntax-colored UI bars desaturates to gray. In `4:4:4`, every 1px column and bar edge stays intact.
+In `4:2:0`, halving U/V chroma planes to `640x360` visibly smears and desaturates 1px red `-` diff lines on dark crimson, magenta `@@` hunk headers, and red/magenta syntax tokens in 9pt code. In `4:4:4`, full `1280x720` chroma planes preserve every 1px glyph stroke cleanly.
 
 ## Reproducibility
 

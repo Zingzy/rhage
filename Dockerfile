@@ -46,18 +46,20 @@ COPY apps/ ./apps/
 COPY web/ ./web/
 COPY Makefile ./Makefile
 
-RUN if [ -f packages/fec/package.blood ]; then \
+RUN set -eux; \
+    export XDG_CACHE_HOME=/tmp/blood-cache; \
+    if [ -f packages/fec/package.blood ]; then \
       (cd packages/fec && blood build --emit cdylib --target wasm32-unknown-unknown --release -o ../../web/pulse-fec.wasm); \
-    fi && \
-    node packages/ws_server/gen_assets.mjs
-
-RUN mkdir -p /out && \
-    ARCH="${TARGETARCH:-$(uname -m)}" && \
+    fi; \
+    node packages/ws_server/gen_assets.mjs; \
+    mkdir -p /out; \
+    ARCH="${TARGETARCH:-$(uname -m)}"; \
     if [ "${ARCH}" = "amd64" ] || [ "${ARCH}" = "x86_64" ]; then \
       (cd apps/rhage && BLOOD_NO_RELR=1 BLOOD_CPU=x86-64-v2 blood build --release -o /out/rhage); \
     else \
       (cd apps/rhage && BLOOD_NO_RELR=1 blood build --release -o /out/rhage); \
-    fi
+    fi; \
+    rm -rf /tmp/blood-cache
 
 FROM ubuntu:22.04 AS runtime
 

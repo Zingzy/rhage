@@ -1,0 +1,575 @@
+namespace rhage.capture_macos
+
+pub const ADAPTIVE_SCALE_DEFAULT_HIGH_MS: f64 = 7.4
+pub const ADAPTIVE_SCALE_DEFAULT_HYSTERESIS_MS: f64 = 0.6
+pub const ADAPTIVE_SCALE_DEFAULT_SETTLE_MS: u64 = 180
+pub const ADAPTIVE_SCALE_DEFAULT_TRIGGER_FRAMES: u64 = 4
+pub const ADAPTIVE_SCALE_DEFAULT_WINDOW: u64 = 6
+pub const ADAPTIVE_SCALE_TARGET_MAX_WIDTH: i32 = 2560
+pub const ADAPTIVE_SCALE_TARGET_MAX_HEIGHT: i32 = 1664
+pub const ADAPTIVE_SCALE_IDLE_DIRTY_PCT: f32 = 15.0
+
+pub const BARCODE_MAGIC: u8 = 0xA5
+pub const BARCODE_PAYLOAD_LEN: u64 = 10
+
+@derive(Copy, Eq, Show)
+pub enum DemoPixelFormat {
+    Bgra
+    Nv12
+    Yuv444f
+}
+
+pub fn DemoPixelFormat.to_metal_mode(f: DemoPixelFormat) -> i32 {
+    match f {
+        .Bgra => 0
+        .Nv12 => 1
+        .Yuv444f => 2
+    }
+}
+
+pub struct CaptureError {
+    pub code: i32
+    pub message: str
+}
+
+@derive(Copy)
+pub struct DemoInspectResult {
+    pub barcode: [u8; 10]
+    pub chroma_delta: i32
+}
+
+pub linear struct PixelBuffer {
+    priv raw: RawPixelBuffer
+    pub width: i32
+    pub height: i32
+    pub pts_us: u64
+    pub grab_us: u32
+    pub gpu_us: u32
+    pub dirty_pct: f32
+    pub dirty_rects: i32
+    pub has_dirty: bool
+}
+
+pub fn PixelBuffer.from_raw(raw: RawPixelBuffer, width: i32, height: i32, grab_us: u32, gpu_us: u32) -> PixelBuffer {
+    PixelBuffer {
+        raw,
+        width,
+        height,
+        pts_us: 0,
+        grab_us,
+        gpu_us,
+        dirty_pct: 100.0,
+        dirty_rects: 0,
+        has_dirty: false,
+    }
+}
+
+pub fn PixelBuffer.handle(pb: PixelBuffer) -> RawPixelBuffer { pb.raw }
+
+pub fn PixelBuffer.format_fourcc(pb: PixelBuffer) -> u32 needs { CaptureNative } {
+    CaptureNative.metal_pixel_buffer_format(pb.raw)
+}
+
+pub fn PixelBuffer.is_444f(pb: PixelBuffer) -> bool needs { CaptureNative } {
+    let pf = pb.format_fourcc()
+    pf == FOURCC_444F || pf == FOURCC_444V
+}
+
+pub fn PixelBuffer.inspect_demo(pb: PixelBuffer) -> Option<DemoInspectResult> needs { CaptureNative } {
+    let bc: Vec<u8> = Vec.filled(BARCODE_PAYLOAD_LEN, 0)
+    let delta: i32 = 0
+    let rc = CaptureNative.metal_inspect_demo_frame(pb.raw, mut bc.items.slice_mut(0, BARCODE_PAYLOAD_LEN), mut delta)
+    if rc != 0 { return .None }
+    let arr: [u8; 10] = [
+        bc[0], bc[1], bc[2], bc[3], bc[4],
+        bc[5], bc[6], bc[7], bc[8], bc[9],
+    ]
+    .Some(DemoInspectResult { barcode: arr, chroma_delta: delta })
+}
+
+pub fn PixelBuffer.release(move pb: PixelBuffer) needs { CaptureNative } {
+    let PixelBuffer { raw, .. } = pb
+    CaptureNative.vt_pixel_buffer_release(raw)
+}
+
+pub fn verify_barcode_checksum(barcode: [u8; 10]) -> bool {
+    if barcode[0] != BARCODE_MAGIC { return false }
+    let cksum = loop (i: u64 = 0, c: u8 = 0x5A) {
+        if i >= 9 { break c }
+        let x: u8 = c ^ barcode[i]
+        let rot: u8 = (x << 1) | (x >> 7)
+        continue(i + 1, rot)
+    }
+    cksum == barcode[9]
+}
+
+pub fn preflight_screen_capture() -> bool needs { CaptureNative } {
+    CaptureNative.sck_preflight_screen_capture() != 0
+}
+
+pub fn main_display_pixel_size() -> (i32, i32) needs { CaptureNative } {
+    let w: i32 = 0
+    let h: i32 = 0
+    CaptureNative.sck_main_display_pixel_size(mut w, mut h)
+    if w <= 0 || h <= 0 { (1920, 1080) } else { (w, h) }
+}
+
+pub fn create_synthetic_bgra_frame(width: i32, height: i32, frame_idx: u64) -> PixelBuffer needs { CaptureNative } fails { CaptureError } {
+    let maybe_pb = CaptureNative.vt_demo_bgra_frame_create(width, height, frame_idx)
+    let .Some(raw) = maybe_pb else {
+        fail CaptureError { code: -1, message: "vt_demo_bgra_frame_create failed" }
+    }
+    PixelBuffer.from_raw(raw, width, height, 0, 0)
+}
+
+@derive(Copy)
+enum DemoPoolInner {
+    Metal(RawMetalDemoPool)
+    Cpu(RawCpuDemoPool)
+}
+
+pub linear struct DemoCapture {
+    priv pool: DemoPoolInner
+    priv width: i32
+    priv height: i32
+    priv fps: i32
+    priv format: DemoPixelFormat
+    priv frame_idx: u64
+    priv last_gpu_us: u32
+}
+
+pub fn DemoCapture.open(width: i32, height: i32, fps: i32, format: DemoPixelFormat, prefer_metal: bool) -> DemoCapture needs { CaptureNative } fails { CaptureError } {
+    if width < 64 || height < 64 || (width % 2) != 0 || (height % 2) != 0 {
+        fail CaptureError { code: -1, message: "invalid demo dimensions ${width}x${height} (must be even and >= 64x64)" }
+    }
+    let eff_fps = if fps > 0 { fps } else { DEFAULT_FPS }
+    if prefer_metal && metal_available() {
+        let maybe_mp = CaptureNative.metal_demo_pool_create(width, height, format.to_metal_mode())
+        if maybe_mp is .Some(mp) {
+            return DemoCapture {
+                pool: .Metal(mp),
+                width,
+                height,
+                fps: eff_fps,
+                format,
+                frame_idx: 0,
+                last_gpu_us: 0,
+            }
+        }
+    }
+    let is_nv12: i32 = if format is .Nv12 { 1 } else { 0 }
+    let maybe_cp = CaptureNative.vt_demo_pool_create_fmt(width, height, is_nv12)
+    let .Some(cp) = maybe_cp else {
+        fail CaptureError { code: -1, message: "failed to allocate demo IOSurface pool (${width}x${height})" }
+    }
+    DemoCapture {
+        pool: .Cpu(cp),
+        width,
+        height,
+        fps: eff_fps,
+        format,
+        frame_idx: 0,
+        last_gpu_us: 0,
+    }
+}
+
+pub fn DemoCapture.open_for_chroma(width: i32, height: i32, fps: i32, chroma: Chroma) -> DemoCapture needs { CaptureNative } fails { CaptureError } {
+    let fmt: DemoPixelFormat = if chroma is .Yuv444 { .Yuv444f } else { .Nv12 }
+    DemoCapture.open(width, height, fps, fmt, true)?
+}
+
+pub fn DemoCapture.next_frame(mut d: DemoCapture, wall_unix_us: u64) -> PixelBuffer needs { CaptureNative } fails { CaptureError } {
+    let idx = d.frame_idx
+    d.frame_idx += 1
+    let gen_us: u32 = 0
+    let gpu_us: u32 = 0
+    let maybe_pb = match d.pool {
+        .Metal(mp) => CaptureNative.metal_demo_pool_next_frame(mp, idx, wall_unix_us, mut gen_us, mut gpu_us)
+        .Cpu(cp) => CaptureNative.vt_demo_pool_next_frame(cp, idx, wall_unix_us, mut gen_us)
+    }
+    let .Some(raw) = maybe_pb else {
+        fail CaptureError { code: -1, message: "failed to generate demo CVPixelBuffer" }
+    }
+    d.last_gpu_us = gpu_us
+    PixelBuffer {
+        raw,
+        width: d.width,
+        height: d.height,
+        pts_us: idx * (1_000_000u64 / d.fps.to_u64()),
+        grab_us: gen_us,
+        gpu_us,
+        dirty_pct: 22.0,
+        dirty_rects: 2,
+        has_dirty: true,
+    }
+}
+
+pub fn DemoCapture.dimensions(d: DemoCapture) -> (i32, i32) { (d.width, d.height) }
+pub fn DemoCapture.last_gpu_us(d: DemoCapture) -> u32 { d.last_gpu_us }
+pub fn DemoCapture.using_metal(d: DemoCapture) -> bool {
+    match d.pool {
+        .Metal(_) => true
+        .Cpu(_) => false
+    }
+}
+
+pub fn DemoCapture.backend(d: DemoCapture) -> str {
+    match (d.pool, d.format) {
+        (.Metal(_), .Yuv444f) => "demo-metal-444f"
+        (.Metal(_), .Nv12) => "demo-metal-420f"
+        (.Metal(_), .Bgra) => "demo-metal-bgra"
+        (.Cpu(_), .Nv12) => "demo-cvpixelbuffer-nv12"
+        (.Cpu(_), _) => "demo-cvpixelbuffer-bgra"
+    }
+}
+
+pub fn DemoCapture.close(move d: DemoCapture) needs { CaptureNative } {
+    let DemoCapture { pool, .. } = d
+    match move pool {
+        .Metal(mp) => CaptureNative.metal_demo_pool_destroy(mp)
+        .Cpu(cp) => CaptureNative.vt_demo_pool_destroy(cp)
+    }
+}
+
+pub linear struct SckCapture {
+    priv handle: RawSckCapture
+    priv width: i32
+    priv height: i32
+    priv capture_audio: bool
+    priv shows_cursor: bool
+}
+
+@derive(Copy, Eq)
+pub struct SckCaptureOptions {
+    pub width: i32
+    pub height: i32
+    pub fps: i32 = 60
+    pub chroma: Chroma = .Yuv444
+    pub capture_audio: bool = false
+    pub hide_remote_cursor: bool = false
+}
+
+pub fn SckCapture.open(opts: SckCaptureOptions) -> SckCapture needs { CaptureNative } fails { CaptureError } {
+    let err_buf: Vec<u8> = Vec.filled(512, 0)
+    let c_audio: i32 = if opts.capture_audio { 1 } else { 0 }
+    let c_hide: i32 = if opts.hide_remote_cursor { 1 } else { 0 }
+    let maybe_h = CaptureNative.sck_capture_create_with_options(
+        opts.width,
+        opts.height,
+        opts.fps,
+        opts.chroma.to_raw(),
+        c_audio,
+        c_hide,
+        mut err_buf.items.slice_mut(0, 512),
+        std.ffi.CSize.from_u64(512),
+    )
+    let .Some(handle) = maybe_h else {
+        fail CaptureError { code: -1, message: decode_c_buf_str(err_buf, 512) }
+    }
+    SckCapture {
+        handle,
+        width: CaptureNative.sck_capture_width(handle),
+        height: CaptureNative.sck_capture_height(handle),
+        capture_audio: CaptureNative.sck_capture_audio_enabled(handle) != 0,
+        shows_cursor: CaptureNative.sck_capture_shows_cursor(handle) != 0,
+    }
+}
+
+pub fn SckCapture.start(c: SckCapture) needs { CaptureNative } fails { CaptureError } {
+    let err_buf: Vec<u8> = Vec.filled(512, 0)
+    let rc = CaptureNative.sck_capture_start(c.handle, mut err_buf.items.slice_mut(0, 512), std.ffi.CSize.from_u64(512))
+    if rc != 0 {
+        fail CaptureError { code: rc, message: decode_c_buf_str(err_buf, 512) }
+    }
+}
+
+pub fn SckCapture.wait_frame(c: SckCapture, timeout_ms: i32) -> Option<PixelBuffer> needs { CaptureNative } fails { CaptureError } {
+    let raw = RawSckCapturedFrame {
+        pixel_buffer: 0,
+        width: 0,
+        height: 0,
+        grab_us: 0,
+        dirty_pct: 0.0,
+        dirty_rects: 0,
+        has_dirty: 0,
+    }
+    let rc = CaptureNative.sck_capture_wait_frame(c.handle, timeout_ms, mut raw)
+    if rc == 0 { return .None }
+    if rc < 0 || raw.pixel_buffer == 0 {
+        fail CaptureError { code: rc, message: "ScreenCaptureKit stream stopped" }
+    }
+    .Some(PixelBuffer {
+        raw: raw_pixel_buffer_from_addr(raw.pixel_buffer),
+        width: raw.width,
+        height: raw.height,
+        pts_us: 0,
+        grab_us: raw.grab_us,
+        gpu_us: 0,
+        dirty_pct: raw.dirty_pct,
+        dirty_rects: raw.dirty_rects,
+        has_dirty: raw.has_dirty != 0,
+    })
+}
+
+pub fn SckCapture.wait_audio(c: SckCapture, timeout_ms: i32) -> Option<(Vec<u8>, u64)> needs { CaptureNative } fails { CaptureError } {
+    let pcm: Vec<u8> = Vec.filled(AUDIO_FRAME_PCM_BYTES, 0)
+    let ts_us: u64 = 0
+    let n = CaptureNative.sck_capture_wait_audio(
+        c.handle,
+        timeout_ms,
+        mut pcm.items.slice_mut(0, AUDIO_FRAME_PCM_BYTES),
+        AUDIO_FRAME_PCM_BYTES.to_i32(),
+        mut ts_us,
+    )
+    if n == 0 { return .None }
+    if n < 0 {
+        fail CaptureError { code: n, message: "ScreenCaptureKit audio stopped or disabled" }
+    }
+    pcm.truncate(n.to_u64())
+    .Some((pcm, ts_us))
+}
+
+pub fn SckCapture.dimensions(c: SckCapture) -> (i32, i32) { (c.width, c.height) }
+pub fn SckCapture.audio_enabled(c: SckCapture) -> bool { c.capture_audio }
+pub fn SckCapture.shows_cursor(c: SckCapture) -> bool { c.shows_cursor }
+pub fn SckCapture.backend(_c: SckCapture) -> str { "screencapturekit-zerocopy" }
+
+pub fn SckCapture.stop(c: SckCapture) needs { CaptureNative } {
+    CaptureNative.sck_capture_stop(c.handle)
+}
+
+pub fn SckCapture.close(move c: SckCapture) needs { CaptureNative } {
+    let SckCapture { handle, .. } = c
+    CaptureNative.sck_capture_destroy(handle)
+}
+
+priv fn round_even16(v: i32) -> i32 {
+    if v <= 16 { return 16 }
+    ((v + 8) / 16) * 16
+}
+
+pub fn compute_adaptive_step_down_dims(native_w: i32, native_h: i32) -> (i32, i32) {
+    if native_w <= ADAPTIVE_SCALE_TARGET_MAX_WIDTH && native_h <= ADAPTIVE_SCALE_TARGET_MAX_HEIGHT {
+        return (native_w, native_h)
+    }
+    let scale_w: f64 = ADAPTIVE_SCALE_TARGET_MAX_WIDTH.to_f64() / native_w.to_f64()
+    let scale_h: f64 = ADAPTIVE_SCALE_TARGET_MAX_HEIGHT.to_f64() / native_h.to_f64()
+    let scale: f64 = if scale_w < scale_h { scale_w } else { scale_h }
+    let w0 = round_even16((native_w.to_f64() * scale + 0.5).to_i32())
+    let h0 = round_even16((native_h.to_f64() * scale + 0.5).to_i32())
+    let w1 = if w0 < 640 { 640 } else if w0 > native_w { native_w } else { w0 }
+    let h1 = if h0 < 360 { 360 } else if h0 > native_h { native_h } else { h0 }
+    (w1, h1)
+}
+
+@derive(Copy)
+pub struct AdaptiveScaleConfig {
+    pub enabled: bool = true
+    pub native_width: i32
+    pub native_height: i32
+    pub scaled_width: i32 = 0
+    pub scaled_height: i32 = 0
+    pub high_encode_ms: f64 = 7.4
+    pub settle_ms: u64 = 180
+    pub trigger_frames: u64 = 4
+}
+
+@derive(Copy)
+pub struct AdaptiveScaleStats {
+    pub enabled: bool
+    pub scaled_down: bool
+    pub native_width: i32
+    pub native_height: i32
+    pub active_width: i32
+    pub active_height: i32
+    pub switches: u64
+    pub threshold_ms: f64
+    pub settle_ms: u64
+    pub rolling_enc_ms: f64
+}
+
+@derive(Copy)
+pub struct AdaptiveScaleDecision {
+    pub changed: bool
+    pub width: i32
+    pub height: i32
+    pub scaled_down: bool
+}
+
+pub struct AdaptiveScaleController {
+    priv cfg: AdaptiveScaleConfig
+    priv can_scale: bool
+    priv scaled_down: bool
+    priv pixel_ratio: f64
+    priv active_w: i32
+    priv active_h: i32
+    priv window: Vec<f64>
+    priv over_streak: u64
+    priv has_last_switch: bool
+    priv last_switch_ms: u64
+    priv has_settle_since: bool
+    priv settle_since_ms: u64
+    priv rolling_enc_ms: f64
+    priv switches: u64
+}
+
+pub fn AdaptiveScaleController.new(cfg: AdaptiveScaleConfig) -> AdaptiveScaleController {
+    let high_ms = if cfg.high_encode_ms > 0.0 { cfg.high_encode_ms } else { ADAPTIVE_SCALE_DEFAULT_HIGH_MS }
+    let settle = if cfg.settle_ms > 0 { cfg.settle_ms } else { ADAPTIVE_SCALE_DEFAULT_SETTLE_MS }
+    let trig = if cfg.trigger_frames > 0 { cfg.trigger_frames } else { ADAPTIVE_SCALE_DEFAULT_TRIGGER_FRAMES }
+    let (sw, sh) = if cfg.scaled_width > 0 && cfg.scaled_height > 0 {
+        (cfg.scaled_width, cfg.scaled_height)
+    } else {
+        compute_adaptive_step_down_dims(cfg.native_width, cfg.native_height)
+    }
+    let can_scale = cfg.enabled &&
+        cfg.native_width > 0 && cfg.native_height > 0 &&
+        sw > 0 && sh > 0 &&
+        (sw < cfg.native_width || sh < cfg.native_height)
+    let ratio: f64 = if cfg.native_width > 0 && cfg.native_height > 0 {
+        let r = (sw.to_f64() * sh.to_f64()) / (cfg.native_width.to_f64() * cfg.native_height.to_f64())
+        if r <= 0.0 || r > 1.0 { 1.0 } else { r }
+    } else {
+        1.0
+    }
+    let eff = AdaptiveScaleConfig {
+        scaled_width: sw,
+        scaled_height: sh,
+        high_encode_ms: high_ms,
+        settle_ms: settle,
+        trigger_frames: trig,
+        ..cfg
+    }
+    AdaptiveScaleController {
+        cfg: eff,
+        can_scale,
+        scaled_down: false,
+        pixel_ratio: ratio,
+        active_w: cfg.native_width,
+        active_h: cfg.native_height,
+        window: [],
+        over_streak: 0,
+        has_last_switch: false,
+        last_switch_ms: 0,
+        has_settle_since: false,
+        settle_since_ms: 0,
+        rolling_enc_ms: 0.0,
+        switches: 0,
+    }
+}
+
+priv fn push_scale_sample(mut a: AdaptiveScaleController, encode_ms: f64) -> f64 {
+    if a.window.len() >= ADAPTIVE_SCALE_DEFAULT_WINDOW {
+        for i in 1..a.window.len() {
+            a.window[i - 1] = a.window[i]
+        }
+        let last = a.window.len() - 1
+        a.window[last] = encode_ms
+    } else {
+        a.window.push(encode_ms)
+    }
+    let sum = loop (i: u64 = 0, acc: f64 = 0.0) {
+        if i >= a.window.len() { break acc }
+        continue(i + 1, acc + a.window[i])
+    }
+    let avg = sum / a.window.len().to_f64()
+    a.rolling_enc_ms = avg
+    avg
+}
+
+pub fn AdaptiveScaleController.observe_encode(
+    mut a: AdaptiveScaleController,
+    now_ms: u64,
+    encode_ms: f64,
+    dirty_pct: f32,
+    has_dirty: bool,
+) -> AdaptiveScaleDecision {
+    if !a.can_scale {
+        return AdaptiveScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: false }
+    }
+    let avg = push_scale_sample(mut a, encode_ms)
+    if !a.scaled_down {
+        if encode_ms > a.cfg.high_encode_ms || avg > a.cfg.high_encode_ms {
+            a.over_streak += 1
+        } else {
+            a.over_streak = 0
+        }
+        let dwell_ok = !a.has_last_switch || (now_ms >= a.last_switch_ms && (now_ms - a.last_switch_ms) >= a.cfg.settle_ms)
+        if dwell_ok && a.over_streak >= a.cfg.trigger_frames && avg > a.cfg.high_encode_ms {
+            a.scaled_down = true
+            a.active_w = a.cfg.scaled_width
+            a.active_h = a.cfg.scaled_height
+            a.has_last_switch = true
+            a.last_switch_ms = now_ms
+            a.has_settle_since = false
+            a.over_streak = 0
+            a.window.clear()
+            a.switches += 1
+            return AdaptiveScaleDecision { changed: true, width: a.active_w, height: a.active_h, scaled_down: true }
+        }
+        return AdaptiveScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: false }
+    }
+    let projected = avg / a.pixel_ratio
+    let low_thresh = a.cfg.high_encode_ms - ADAPTIVE_SCALE_DEFAULT_HYSTERESIS_MS
+    let settled = (has_dirty && dirty_pct < ADAPTIVE_SCALE_IDLE_DIRTY_PCT) ||
+        (a.window.len() >= a.cfg.trigger_frames && projected < low_thresh)
+    if settled {
+        if !a.has_settle_since {
+            a.has_settle_since = true
+            a.settle_since_ms = now_ms
+        } else if now_ms >= a.settle_since_ms && (now_ms - a.settle_since_ms) >= a.cfg.settle_ms {
+            a.scaled_down = false
+            a.active_w = a.cfg.native_width
+            a.active_h = a.cfg.native_height
+            a.has_last_switch = true
+            a.last_switch_ms = now_ms
+            a.has_settle_since = false
+            a.over_streak = 0
+            a.window.clear()
+            a.switches += 1
+            return AdaptiveScaleDecision { changed: true, width: a.active_w, height: a.active_h, scaled_down: false }
+        }
+    } else {
+        a.has_settle_since = false
+    }
+    AdaptiveScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: true }
+}
+
+pub fn AdaptiveScaleController.observe_idle(mut a: AdaptiveScaleController, now_ms: u64) -> AdaptiveScaleDecision {
+    if !a.can_scale || !a.scaled_down {
+        return AdaptiveScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: a.scaled_down }
+    }
+    if !a.has_settle_since {
+        a.has_settle_since = true
+        a.settle_since_ms = now_ms
+        return AdaptiveScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: true }
+    }
+    if now_ms >= a.settle_since_ms && (now_ms - a.settle_since_ms) >= a.cfg.settle_ms {
+        a.scaled_down = false
+        a.active_w = a.cfg.native_width
+        a.active_h = a.cfg.native_height
+        a.has_last_switch = true
+        a.last_switch_ms = now_ms
+        a.has_settle_since = false
+        a.over_streak = 0
+        a.window.clear()
+        a.switches += 1
+        return AdaptiveScaleDecision { changed: true, width: a.active_w, height: a.active_h, scaled_down: false }
+    }
+    AdaptiveScaleDecision { changed: false, width: a.active_w, height: a.active_h, scaled_down: true }
+}
+
+pub fn AdaptiveScaleController.stats(a: AdaptiveScaleController) -> AdaptiveScaleStats {
+    AdaptiveScaleStats {
+        enabled: a.cfg.enabled,
+        scaled_down: a.scaled_down,
+        native_width: a.cfg.native_width,
+        native_height: a.cfg.native_height,
+        active_width: a.active_w,
+        active_height: a.active_h,
+        switches: a.switches,
+        threshold_ms: a.cfg.high_encode_ms,
+        settle_ms: a.cfg.settle_ms,
+        rolling_enc_ms: a.rolling_enc_ms,
+    }
+}

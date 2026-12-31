@@ -1,0 +1,306 @@
+namespace rhage.capture_macos
+
+pub const MAC_MOD_SHIFT: u64 = 0x00020000
+pub const MAC_MOD_CONTROL: u64 = 0x00040000
+pub const MAC_MOD_ALT: u64 = 0x00080000
+pub const MAC_MOD_COMMAND: u64 = 0x00100000
+
+pub const MAX_SMOOTH_SCROLL_PIXELS: i32 = 500
+
+@derive(Copy, Eq)
+pub struct DisplayBounds {
+    pub origin_x: f64
+    pub origin_y: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum MacMouseKind {
+    Move
+    LeftDown
+    LeftUp
+    LeftDrag
+    RightDown
+    RightUp
+    RightDrag
+    CenterDown
+    CenterUp
+    CenterDrag
+}
+
+@derive(Copy, Eq)
+pub struct MacKeyMapping {
+    pub key_code: i32
+    pub is_modifier: bool
+    pub mod_bit: u64
+    pub unicode_cp: u32
+}
+
+@derive(Copy, Eq)
+pub struct ButtonEventMapping {
+    pub kind: MacMouseKind
+    pub button_bit: u32
+}
+
+priv fn is_bad_f64(v: f64) -> bool {
+    v != v || v == (1.0 / 0.0) || v == (-1.0 / 0.0)
+}
+
+pub fn clamp_normalized(v: f64) -> f64 {
+    if is_bad_f64(v) || v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    v
+}
+
+pub fn scale_normalized_point(nx: f64, ny: f64, bounds: DisplayBounds) -> (f64, f64) {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return (bounds.origin_x, bounds.origin_y)
+    }
+    let cx = clamp_normalized(nx)
+    let cy = clamp_normalized(ny)
+    (bounds.origin_x + cx * bounds.width, bounds.origin_y + cy * bounds.height)
+}
+
+priv fn round_f64_i64(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+priv fn clamp_one_scroll_axis(v: f64) -> i32 {
+    if is_bad_f64(v) { return 0 }
+    let n = round_f64_i64(-v)
+    if n > MAX_SMOOTH_SCROLL_PIXELS.to_i64() { return MAX_SMOOTH_SCROLL_PIXELS }
+    if n < (-MAX_SMOOTH_SCROLL_PIXELS).to_i64() { return -MAX_SMOOTH_SCROLL_PIXELS }
+    n.to_i32()
+}
+
+pub fn clamp_scroll_pixels(dx: f64, dy: f64) -> (i32, i32) {
+    (clamp_one_scroll_axis(dx), clamp_one_scroll_axis(dy))
+}
+
+pub fn map_button_event(button: u8, down: bool) -> ButtonEventMapping {
+    match button {
+        3 => ButtonEventMapping { kind: if down { .RightDown } else { .RightUp }, button_bit: 4 }
+        2 => ButtonEventMapping { kind: if down { .CenterDown } else { .CenterUp }, button_bit: 2 }
+        _ => ButtonEventMapping { kind: if down { .LeftDown } else { .LeftUp }, button_bit: 1 }
+    }
+}
+
+pub fn map_move_event(pressed_mask: u32) -> MacMouseKind {
+    if (pressed_mask & 1) != 0 { return .LeftDrag }
+    if (pressed_mask & 4) != 0 { return .RightDrag }
+    if (pressed_mask & 2) != 0 { return .CenterDrag }
+    .Move
+}
+
+priv fn key_only(code: i32) -> MacKeyMapping {
+    MacKeyMapping { key_code: code, is_modifier: false, mod_bit: 0, unicode_cp: 0 }
+}
+
+priv fn key_mod(code: i32, mod_bit: u64) -> MacKeyMapping {
+    MacKeyMapping { key_code: code, is_modifier: true, mod_bit, unicode_cp: 0 }
+}
+
+pub fn map_x11_keysym_to_mac(ks: u32) -> MacKeyMapping {
+    match ks {
+        0xff08 => key_only(0x33)
+        0xff09 => key_only(0x30)
+        0xff0d => key_only(0x24)
+        0xff1b => key_only(0x35)
+        0xffff => key_only(0x75)
+        0xff50 => key_only(0x73)
+        0xff51 => key_only(0x7B)
+        0xff52 => key_only(0x7E)
+        0xff53 => key_only(0x7C)
+        0xff54 => key_only(0x7D)
+        0xff55 => key_only(0x74)
+        0xff56 => key_only(0x79)
+        0xff57 => key_only(0x77)
+        0xffbe => key_only(0x7A)
+        0xffbf => key_only(0x78)
+        0xffc0 => key_only(0x63)
+        0xffc1 => key_only(0x76)
+        0xffc2 => key_only(0x60)
+        0xffc3 => key_only(0x61)
+        0xffc4 => key_only(0x62)
+        0xffc5 => key_only(0x64)
+        0xffc6 => key_only(0x65)
+        0xffc7 => key_only(0x6D)
+        0xffc8 => key_only(0x67)
+        0xffc9 => key_only(0x6F)
+        0xffe1 => key_mod(0x38, MAC_MOD_SHIFT)
+        0xffe2 => key_mod(0x3C, MAC_MOD_SHIFT)
+        0xffe3 => key_mod(0x3B, MAC_MOD_CONTROL)
+        0xffe4 => key_mod(0x3E, MAC_MOD_CONTROL)
+        0xffe9 => key_mod(0x3A, MAC_MOD_ALT)
+        0xffea => key_mod(0x3D, MAC_MOD_ALT)
+        0xffeb => key_mod(0x37, MAC_MOD_COMMAND)
+        0xffec => key_mod(0x36, MAC_MOD_COMMAND)
+        0x61 | 0x41 => key_only(0x00)
+        0x73 | 0x53 => key_only(0x01)
+        0x64 | 0x44 => key_only(0x02)
+        0x66 | 0x46 => key_only(0x03)
+        0x68 | 0x48 => key_only(0x04)
+        0x67 | 0x47 => key_only(0x05)
+        0x7A | 0x5A => key_only(0x06)
+        0x78 | 0x58 => key_only(0x07)
+        0x63 | 0x43 => key_only(0x08)
+        0x76 | 0x56 => key_only(0x09)
+        0x62 | 0x42 => key_only(0x0B)
+        0x71 | 0x51 => key_only(0x0C)
+        0x77 | 0x57 => key_only(0x0D)
+        0x65 | 0x45 => key_only(0x0E)
+        0x72 | 0x52 => key_only(0x0F)
+        0x79 | 0x59 => key_only(0x10)
+        0x74 | 0x54 => key_only(0x11)
+        0x6F | 0x4F => key_only(0x1F)
+        0x75 | 0x55 => key_only(0x20)
+        0x69 | 0x49 => key_only(0x22)
+        0x70 | 0x50 => key_only(0x23)
+        0x6C | 0x4C => key_only(0x25)
+        0x6A | 0x4A => key_only(0x26)
+        0x6B | 0x4B => key_only(0x28)
+        0x6E | 0x4E => key_only(0x2D)
+        0x6D | 0x4D => key_only(0x2E)
+        0x31 | 0x21 => key_only(0x12)
+        0x32 | 0x40 => key_only(0x13)
+        0x33 | 0x23 => key_only(0x14)
+        0x34 | 0x24 => key_only(0x15)
+        0x35 | 0x25 => key_only(0x17)
+        0x36 | 0x5E => key_only(0x16)
+        0x37 | 0x26 => key_only(0x1A)
+        0x38 | 0x2A => key_only(0x1C)
+        0x39 | 0x28 => key_only(0x19)
+        0x30 | 0x29 => key_only(0x1D)
+        0x2D | 0x5F => key_only(0x1B)
+        0x3D | 0x2B => key_only(0x18)
+        0x5B | 0x7B => key_only(0x21)
+        0x5D | 0x7D => key_only(0x1E)
+        0x5C | 0x7C => key_only(0x2A)
+        0x3B | 0x3A => key_only(0x29)
+        0x27 | 0x22 => key_only(0x27)
+        0x2C | 0x3C => key_only(0x2B)
+        0x2E | 0x3E => key_only(0x2F)
+        0x2F | 0x3F => key_only(0x2C)
+        0x60 | 0x7E => key_only(0x32)
+        0x20 => key_only(0x31)
+        _ => {
+            let cp = if ks > 0x01000000 { ks - 0x01000000 } else { ks }
+            if cp >= 0x20 && cp <= 0xFFFF {
+                MacKeyMapping { key_code: -1, is_modifier: false, mod_bit: 0, unicode_cp: cp }
+            } else {
+                key_only(-1)
+            }
+        }
+    }
+}
+
+pub fn preflight_accessibility() -> bool needs { CaptureNative } {
+    CaptureNative.cg_preflight_accessibility() != 0
+}
+
+pub linear struct CgInput {
+    priv handle: RawCgInput
+}
+
+pub fn CgInput.open() -> Option<CgInput> needs { CaptureNative } {
+    let maybe_h = CaptureNative.cg_input_create()
+    let .Some(handle) = maybe_h else { return .None }
+    .Some(CgInput { handle })
+}
+
+pub fn CgInput.move_to(inp: CgInput, nx: f64, ny: f64) needs { CaptureNative } {
+    if !preflight_accessibility() { return }
+    CaptureNative.cg_input_move(inp.handle, clamp_normalized(nx), clamp_normalized(ny))
+}
+
+pub fn CgInput.button(inp: CgInput, button: u8, down: bool, nx: f64, ny: f64) needs { CaptureNative } {
+    if !preflight_accessibility() { return }
+    let d: i32 = if down { 1 } else { 0 }
+    CaptureNative.cg_input_button(inp.handle, button, d, clamp_normalized(nx), clamp_normalized(ny))
+}
+
+pub fn CgInput.wheel(inp: CgInput, dx: i32, dy: i32) needs { CaptureNative } {
+    if !preflight_accessibility() { return }
+    CaptureNative.cg_input_wheel(inp.handle, dx, dy)
+}
+
+pub fn CgInput.wheel_pixels(inp: CgInput, has_pos: bool, nx: f64, ny: f64, dx: f64, dy: f64) needs { CaptureNative } {
+    if !preflight_accessibility() { return }
+    let hp: i32 = if has_pos { 1 } else { 0 }
+    CaptureNative.cg_input_wheel_pixels(inp.handle, hp, clamp_normalized(nx), clamp_normalized(ny), dx, dy)
+}
+
+pub fn CgInput.key(inp: CgInput, keysym: u32, down: bool) needs { CaptureNative } {
+    if !preflight_accessibility() { return }
+    let d: i32 = if down { 1 } else { 0 }
+    CaptureNative.cg_input_key(inp.handle, keysym, d)
+}
+
+pub fn CgInput.paste(inp: CgInput, text: str) needs { CaptureNative } fails { std.Malformed } {
+    if text.is_empty() || !preflight_accessibility() { return }
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(text)?
+        CaptureNative.cg_input_paste(inp.handle, cs)
+    }
+}
+
+pub fn CgInput.release_all(inp: CgInput) needs { CaptureNative } {
+    CaptureNative.cg_input_release_all(inp.handle)
+}
+
+pub fn CgInput.close(move inp: CgInput) needs { CaptureNative } {
+    let CgInput { handle } = inp
+    CaptureNative.cg_input_destroy(handle)
+}
+
+pub linear struct GuardedInput {
+    priv allow: bool
+    priv inner: Option<CgInput>
+}
+
+pub fn GuardedInput.new(allow: bool, move inner: Option<CgInput>) -> GuardedInput {
+    GuardedInput { allow, inner }
+}
+
+pub fn GuardedInput.allowed(g: GuardedInput) -> bool {
+    g.allow && g.inner.is_some()
+}
+
+pub fn GuardedInput.move_to(g: GuardedInput, nx: f64, ny: f64) needs { CaptureNative } {
+    if !g.allow { return }
+    if g.inner is .Some(inp) { inp.move_to(nx, ny) }
+}
+
+pub fn GuardedInput.button(g: GuardedInput, button: u8, down: bool, nx: f64, ny: f64) needs { CaptureNative } {
+    if !g.allow { return }
+    if g.inner is .Some(inp) { inp.button(button, down, nx, ny) }
+}
+
+pub fn GuardedInput.wheel(g: GuardedInput, dx: i32, dy: i32) needs { CaptureNative } {
+    if !g.allow { return }
+    if g.inner is .Some(inp) { inp.wheel(dx, dy) }
+}
+
+pub fn GuardedInput.wheel_pixels(g: GuardedInput, has_pos: bool, nx: f64, ny: f64, dx: f64, dy: f64) needs { CaptureNative } {
+    if !g.allow { return }
+    if g.inner is .Some(inp) { inp.wheel_pixels(has_pos, nx, ny, dx, dy) }
+}
+
+pub fn GuardedInput.key(g: GuardedInput, keysym: u32, down: bool) needs { CaptureNative } {
+    if !g.allow { return }
+    if g.inner is .Some(inp) { inp.key(keysym, down) }
+}
+
+pub fn GuardedInput.release_all(g: GuardedInput) needs { CaptureNative } {
+    if !g.allow { return }
+    if g.inner is .Some(inp) { inp.release_all() }
+}
+
+pub fn GuardedInput.close(move g: GuardedInput) needs { CaptureNative } {
+    let GuardedInput { inner, .. } = g
+    match move inner {
+        .Some(inp) => inp.close()
+        .None => ()
+    }
+}

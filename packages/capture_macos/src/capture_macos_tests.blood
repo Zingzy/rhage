@@ -1,0 +1,664 @@
+namespace rhage.capture_macos
+
+priv fn fail_msg(msg: str) {
+    dbg(msg.clone())
+    assert false
+}
+
+priv fn assert_annexb_idr_and_p_frames(
+    codec: Codec,
+    chroma: Chroma,
+    width: i32,
+    height: i32,
+    frames: u64,
+    verify_h264_zero_reorder: bool,
+    verify_hevc_444_sps: bool,
+) -> (u64, u64, u64, u64, str) needs { CaptureNative } {
+    let cfg = EncoderConfig {
+        width,
+        height,
+        fps: 60,
+        codec,
+        chroma,
+        bitrate_kbps: 12000,
+        max_bitrate_kbps: 18000,
+        low_latency: true,
+    }
+    let enc = VideoEncoder.open(cfg) catch {
+        EncoderError { message, .. } => {
+            fail_msg("encoder open failed: $message")
+            return (0, 0, 0, 0, "")
+        }
+    }
+    let cap = DemoCapture.open_for_chroma(width, height, 60, chroma) catch {
+        CaptureError { message, .. } => {
+            enc.close()
+            fail_msg("demo capture open failed: $message")
+            return (0, 0, 0, 0, "")
+        }
+    }
+
+    let idr_bytes: u64 = 0
+    let p_bytes_total: u64 = 0
+    let p_count: u64 = 0
+    let enc_us_total: u64 = 0
+    let gpu_us_total: u64 = 0
+    let enc_id = enc.encoder_id()
+    let hw = enc.using_hardware()
+    assert hw
+
+    for i in 0..frames {
+        let pb = cap.next_frame(1_700_000_000_000 + i * 16_666) catch {
+            CaptureError { message, .. } => {
+                cap.close()
+                enc.close()
+                fail_msg("next_frame failed: $message")
+                return (0, 0, 0, 0, "")
+            }
+        }
+        if i == 0 {
+            if chroma is .Yuv444 {
+                assert pb.is_444f()
+            }
+            if pb.inspect_demo() is .Some(info) {
+                assert verify_barcode_checksum(info.barcode)
+                if chroma is .Yuv444 {
+                    assert info.chroma_delta > 20
+                }
+            } else {
+                fail_msg("inspect_demo failed")
+            }
+        }
+        gpu_us_total += pb.gpu_us.to_u64()
+        let force_idr = i == 0
+        let maybe_out = enc.encode_pixel_buffer(pb.handle(), pb.pts_us, force_idr) catch {
+            EncoderError { message, .. } => {
+                pb.release()
+                cap.close()
+                enc.close()
+                fail_msg("encode failed at frame $i: $message")
+                return (0, 0, 0, 0, "")
+            }
+        }
+        pb.release()
+        let .Some(out) = maybe_out else {
+            cap.close()
+            enc.close()
+            fail_msg("encoder dropped frame $i")
+            return (0, 0, 0, 0, "")
+        }
+        assert out.data.len() > 4
+        assert has_annexb_start_code(out.data)
+        enc_us_total += out.encode_us.to_u64()
+        if i == 0 {
+            assert out.is_keyframe
+            idr_bytes = out.data.len()
+            if verify_h264_zero_reorder {
+                let sps = verify_h264_sps_zero_reorder(out.data)
+                assert sps.found_sps
+                assert sps.has_bitstream_restriction
+                assert sps.max_num_reorder_frames == 0
+            }
+            if verify_hevc_444_sps {
+                let sps = parse_sps_chroma_idc(out.data, .Hevc)
+                assert sps.found_sps
+                assert sps.chroma_idc == 3
+            }
+        } else {
+            p_bytes_total += out.data.len()
+            p_count += 1
+        }
+    }
+
+    let forced_pb = cap.next_frame(1_700_000_000_000 + frames * 16_666) catch {
+        CaptureError { message, .. } => {
+            cap.close()
+            enc.close()
+            fail_msg("forced IDR next_frame failed: $message")
+            return (0, 0, 0, 0, "")
+        }
+    }
+    let forced_out = enc.encode_pixel_buffer(forced_pb.handle(), forced_pb.pts_us, true) catch {
+        EncoderError { message, .. } => {
+            forced_pb.release()
+            cap.close()
+            enc.close()
+            fail_msg("forced IDR encode failed: $message")
+            return (0, 0, 0, 0, "")
+        }
+    }
+    forced_pb.release()
+    let .Some(f_idr) = forced_out else {
+        cap.close()
+        enc.close()
+        fail_msg("forced IDR was dropped")
+        return (0, 0, 0, 0, "")
+    }
+    assert f_idr.is_keyframe
+    assert has_annexb_start_code(f_idr.data)
+    assert f_idr.data.len() > 0
+
+    enc.update_rate(8000, 12000, 0.0) catch {
+        EncoderError { message, .. } => {
+            cap.close()
+            enc.close()
+            fail_msg("update_rate failed: $message")
+            return (0, 0, 0, 0, "")
+        }
+    }
+
+    cap.close()
+    enc.close()
+    let avg_p = if p_count > 0 { p_bytes_total / p_count } else { 0 }
+    let avg_enc_us = enc_us_total / frames
+    let avg_gpu_us = gpu_us_total / frames
+    (idr_bytes, avg_p, avg_enc_us, avg_gpu_us, enc_id)
+}
+
+test "metal device and 444f bgra csc shader" {
+    provide { CaptureNative, std.sys.Host } {
+        if !is_macos() { return }
+        assert metal_available()
+        let dev = metal_device_name()
+        assert !dev.is_empty()
+
+        let bgra_pb = create_synthetic_bgra_frame(1280, 720, 7) catch {
+            CaptureError { message, .. } => {
+                fail_msg("create_synthetic_bgra_frame failed: $message")
+                return
+            }
+        }
+        assert bgra_pb.format_fourcc() == FOURCC_BGRA
+
+        let scaler = MetalScaler.open(1280, 720, .Yuv444) catch {
+            EncoderError { message, .. } => {
+                bgra_pb.release()
+                fail_msg("MetalScaler.open failed: $message")
+                return
+            }
+        }
+
+        let warmup_res = scaler.convert_raw(bgra_pb.handle()) catch {
+            EncoderError { message, .. } => {
+                scaler.close()
+                bgra_pb.release()
+                fail_msg("warmup convert failed: $message")
+                return
+            }
+        }
+        let warmup_pb = PixelBuffer.from_raw(warmup_res.0, 1280, 720, 0, warmup_res.1)
+        assert warmup_pb.is_444f()
+        warmup_pb.release()
+
+        let total_us: u64 = 0
+        for _ in 0..20 {
+            let conv = scaler.convert_raw(bgra_pb.handle()) catch {
+                EncoderError { message, .. } => {
+                    scaler.close()
+                    bgra_pb.release()
+                    fail_msg("convert failed: $message")
+                    return
+                }
+            }
+            total_us += conv.1.to_u64()
+            let dst = PixelBuffer.from_raw(conv.0, 1280, 720, 0, conv.1)
+            assert dst.format_fourcc() == FOURCC_444F
+            dst.release()
+        }
+        scaler.close()
+        bgra_pb.release()
+        let avg_csc_us = total_us / 20
+        std.sys.Stdio.eprintln("[METRIC] Metal=$dev BGRA->444f 1280x720 avg=${avg_csc_us} us")
+    }
+}
+
+test "videotoolbox h264 420 zero reorder sps patch" {
+    provide { CaptureNative, std.sys.Host } {
+        if !is_macos() { return }
+        let (idr, avg_p, avg_enc, avg_gpu, id) = assert_annexb_idr_and_p_frames(.H264, .Yuv420, 1280, 720, 12, true, false)
+        assert idr > 0
+        assert avg_p > 0
+        std.sys.Stdio.eprintln("[METRIC] VT H.264 4:2:0 1280x720 id=$id IDR=${idr}B avgP=${avg_p}B enc=${avg_enc}us gpu=${avg_gpu}us")
+    }
+}
+
+test "videotoolbox hevc 444 hardware encode and sps verification" {
+    provide { CaptureNative, std.sys.Host } {
+        if !is_macos() { return }
+        let p = probe_chroma444(.Hevc)
+        assert p.supports_true_444()
+        let (idr, avg_p, avg_enc, avg_gpu, id) = assert_annexb_idr_and_p_frames(.Hevc, .Yuv444, 1920, 1080, 60, false, true)
+        assert idr > 0
+        assert avg_p > 0
+        std.sys.Stdio.eprintln("[METRIC] VT HEVC 4:4:4 1920x1080 id=$id IDR=${idr}B avgP=${avg_p}B enc=${avg_enc}us gpu=${avg_gpu}us")
+    }
+}
+
+test "videotoolbox hevc 420 hardware encode" {
+    provide { CaptureNative, std.sys.Host } {
+        if !is_macos() { return }
+        let (idr, avg_p, avg_enc, avg_gpu, id) = assert_annexb_idr_and_p_frames(.Hevc, .Yuv420, 1280, 720, 10, false, false)
+        assert idr > 0
+        assert avg_p > 0
+        std.sys.Stdio.eprintln("[METRIC] VT HEVC 4:2:0 1280x720 id=$id IDR=${idr}B avgP=${avg_p}B enc=${avg_enc}us gpu=${avg_gpu}us")
+    }
+}
+
+test "videotoolbox encode_bgra cpu fallback path" {
+    provide { CaptureNative } {
+        if !is_macos() { return }
+        let cfg = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            codec: .H264,
+            chroma: .Yuv420,
+            bitrate_kbps: 4000,
+            max_bitrate_kbps: 6000,
+            low_latency: true,
+        }
+        let enc = VideoEncoder.open(cfg) catch {
+            EncoderError { message, .. } => {
+                fail_msg("encode_bgra open failed: $message")
+                return
+            }
+        }
+        let bgra: Vec<u8> = Vec.filled(640 * 360 * 4, 96)
+        let res = enc.encode_bgra(bgra, 640 * 4, 0, true) catch {
+            EncoderError { message, .. } => {
+                enc.close()
+                fail_msg("encode_bgra failed: $message")
+                return
+            }
+        }
+        enc.close()
+        let .Some(out) = res else {
+            fail_msg("encode_bgra dropped IDR")
+            return
+        }
+        assert out.is_keyframe
+        assert out.data.len() > 0
+        assert has_annexb_start_code(out.data)
+    }
+}
+
+priv struct TestBitWriter {
+    buf: Vec<u8>
+    cur: u8
+    bits: u32
+}
+
+priv fn TestBitWriter.new() -> TestBitWriter {
+    TestBitWriter { buf: [], cur: 0, bits: 0 }
+}
+
+priv fn TestBitWriter.write_bit(mut bw: TestBitWriter, bit: u32) {
+    bw.cur = (bw.cur << 1) | (bit & 1).to_u8()
+    bw.bits += 1
+    if bw.bits == 8 {
+        bw.buf.push(bw.cur)
+        bw.cur = 0
+        bw.bits = 0
+    }
+}
+
+priv fn TestBitWriter.write_bits(mut bw: TestBitWriter, val: u32, n: u32) {
+    for i in 0..n {
+        let shift = n - 1 - i
+        bw.write_bit((val >> shift) & 1)
+    }
+}
+
+priv fn TestBitWriter.write_ue(mut bw: TestBitWriter, val: u32) {
+    let v = val + 1
+    let width = loop (tmp: u32 = v, b: u32 = 0) {
+        if tmp == 0 { break b }
+        continue(tmp >> 1, b + 1)
+    }
+    for _ in 0..(width - 1) {
+        bw.write_bit(0)
+    }
+    bw.write_bits(v, width)
+}
+
+priv fn TestBitWriter.finish_sps_nalu(mut bw: TestBitWriter) -> Vec<u8> {
+    bw.write_bit(1)
+    while bw.bits != 0 {
+        bw.write_bit(0)
+    }
+    let out: Vec<u8> = [0x67]
+    let zeros: u32 = 0
+    for b in bw.buf {
+        if zeros >= 2 && b <= 3 {
+            out.push(0x03)
+            zeros = 0
+        }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+priv fn has_forbidden_epb_seq(nalu: [u8]) -> bool {
+    if nalu.len() < 4 { return false }
+    for i in 1..(nalu.len() - 2) {
+        if nalu[i] == 0 && nalu[i + 1] == 0 && nalu[i + 2] <= 2 {
+            return true
+        }
+    }
+    false
+}
+
+test "h264 sps zero reorder standalone patcher" {
+    provide { CaptureNative } {
+        if !is_macos() { return }
+        let bw = TestBitWriter.new()
+        bw.write_bits(100, 8)
+        bw.write_bits(0, 8)
+        bw.write_bits(40, 8)
+        bw.write_ue(0)
+        bw.write_ue(1)
+        bw.write_ue(0)
+        bw.write_ue(0)
+        bw.write_bit(0)
+        bw.write_bit(0)
+        bw.write_ue(0)
+        bw.write_ue(0)
+        bw.write_ue(4)
+        bw.write_ue(4)
+        bw.write_bit(0)
+        bw.write_ue(79)
+        bw.write_ue(44)
+        bw.write_bit(1)
+        bw.write_bit(1)
+        bw.write_bit(0)
+        bw.write_bit(1)
+        bw.write_bit(0)
+        bw.write_bit(0)
+        bw.write_bit(0)
+        bw.write_bit(0)
+        bw.write_bit(1)
+        bw.write_bits(1, 32)
+        bw.write_bits(120, 32)
+        bw.write_bit(1)
+        bw.write_bit(0)
+        bw.write_bit(0)
+        bw.write_bit(0)
+        bw.write_bit(0)
+        let sps = bw.finish_sps_nalu()
+
+        let in_annexb: Vec<u8> = [0, 0, 0, 1]
+        Vec.append_copy(mut in_annexb, sps)
+        let before = verify_h264_sps_zero_reorder(in_annexb)
+        assert before.found_sps
+        assert !before.has_bitstream_restriction
+
+        let .Some(patched) = patch_h264_sps_zero_reorder(sps) else {
+            fail_msg("patch_h264_sps_zero_reorder returned None")
+            return
+        }
+        assert patched.len() == sps.len() + 3
+        assert patched[0] == 0x67
+        assert !has_forbidden_epb_seq(patched)
+
+        let annexb: Vec<u8> = [0, 0, 0, 1]
+        Vec.append_copy(mut annexb, patched)
+        let info = verify_h264_sps_zero_reorder(annexb)
+        assert info.found_sps
+        assert info.has_bitstream_restriction
+        assert info.max_num_reorder_frames == 0
+    }
+}
+
+test "input mapping and guarded cginput lifecycle" {
+    provide { CaptureNative } {
+        assert map_x11_keysym_to_mac(0x61).key_code == 0x00
+        assert map_x11_keysym_to_mac(0x41).key_code == 0x00
+        assert map_x11_keysym_to_mac(0x7A).key_code == 0x06
+        assert map_x11_keysym_to_mac(0xff0d).key_code == 0x24
+        assert map_x11_keysym_to_mac(0xff1b).key_code == 0x35
+        assert map_x11_keysym_to_mac(0xff51).key_code == 0x7B
+        assert map_x11_keysym_to_mac(0xffbe).key_code == 0x7A
+        assert map_x11_keysym_to_mac(0xffc9).key_code == 0x6F
+        let cmd = map_x11_keysym_to_mac(0xffeb)
+        assert cmd.is_modifier
+        assert cmd.mod_bit == MAC_MOD_COMMAND
+        assert cmd.key_code == 0x37
+        let uni = map_x11_keysym_to_mac(0x010000E9)
+        assert uni.key_code == -1
+        assert uni.unicode_cp == 0xE9
+
+        assert clamp_normalized(-0.5) == 0.0
+        assert clamp_normalized(1.5) == 1.0
+        assert clamp_normalized(0.0 / 0.0) == 0.0
+        assert clamp_normalized(1.0 / 0.0) == 0.0
+
+        let b = DisplayBounds { origin_x: 100.0, origin_y: 50.0, width: 1000.0, height: 500.0 }
+        let (sx, sy) = scale_normalized_point(0.5, 0.25, b)
+        assert sx == 600.0
+        assert sy == 175.0
+
+        let (wx, wy) = clamp_scroll_pixels(12.0, 999.0)
+        assert wx == -12
+        assert wy == -500
+
+        let btn = map_button_event(3, true)
+        assert btn.kind is .RightDown
+        assert btn.button_bit == 4
+        assert map_move_event(1) is .LeftDrag
+        assert map_move_event(4) is .RightDrag
+        assert map_move_event(2) is .CenterDrag
+        assert map_move_event(0) is .Move
+
+        // GuardedInput with allow=false never posts any event; safe release_all + close.
+        let guarded = GuardedInput.new(false, CgInput.open())
+        assert !guarded.allowed()
+        guarded.move_to(0.5, 0.5)
+        guarded.release_all()
+        guarded.close()
+    }
+}
+
+test "cursor unpremultiply downscale and 0x09 dedup" {
+    provide { CaptureNative } {
+        let geom = clamp_cursor_dimensions(256, 128, 64, 32, 128)
+        assert geom.width == 128
+        assert geom.height == 64
+        assert geom.hot_x == 32
+        assert geom.hot_y == 16
+
+        if is_macos() {
+            let .Some(sample) = render_synthetic_cursor_for_test(256, 256, 128.0, 128.0, 32.0, 16.0, 64, 32, 128, 128) else {
+                fail_msg("render_synthetic_cursor_for_test failed")
+                return
+            }
+            assert sample.width == 128
+            assert sample.height == 128
+            assert sample.hot_x == 32
+            assert sample.hot_y == 16
+            assert sample.rgba.len() == 128 * 128 * 4
+            assert sample.rgba[0] >= 120 && sample.rgba[0] <= 136
+            assert sample.rgba[3] == 128
+
+            let dedup = CursorDeduplicator.new()
+            let sample_clone = CursorSample {
+                hot_x: sample.hot_x,
+                hot_y: sample.hot_y,
+                width: sample.width,
+                height: sample.height,
+                rgba: sample.rgba.clone(),
+            }
+            let .Some(pkt) = dedup.encode_if_changed(sample) else {
+                fail_msg("first cursor packet should emit")
+                return
+            }
+            assert pkt[0] == WIRE_MAGIC_CURSOR
+            assert pkt.len() == CURSOR_WIRE_HEADER_LEN + 128 * 128 * 4
+            assert dedup.encode_if_changed(sample_clone).is_none()
+            assert dedup.stats().sent == 1
+            assert dedup.stats().deduped == 1
+        }
+    }
+}
+
+test "clipboard sync echo suppression and utf8 truncation" {
+    assert truncate_clipboard_utf8("hello", 3) == "hel"
+    assert truncate_clipboard_utf8("a\u{e9}b", 2) == "a"
+    let mem = MemoryClipboard.new()
+    let sync = ClipboardSync.new()
+    sync.seed(mem.change_count())
+    assert sync.poll_memory(mem).is_none()
+    mem.write("from-host")
+    let .Some(got) = sync.poll_memory(mem) else {
+        fail_msg("expected poll to return host update")
+        return
+    }
+    assert got == "from-host"
+    assert sync.poll_memory(mem).is_none()
+    assert sync.write_memory(mut mem, "from-client")
+    assert mem.read() == "from-client"
+    assert sync.poll_memory(mem).is_none()
+}
+
+test "audio float32 to pcm16 conversion and opus probe" {
+    provide { CaptureNative } {
+        let mono: Vec<f32> = [0.0, 1.0, -1.0, 2.0, -2.0, 0.0 / 0.0]
+        let pcm_mono = convert_float32_to_pcm16_interleaved(mono, .None, 6, 1, false)
+        assert pcm_mono.len() == 12
+        assert pcm_mono[0] == 0 && pcm_mono[1] == 0
+        assert pcm_mono[2] == 32767 && pcm_mono[3] == 32767
+        assert pcm_mono[4] == -32768 && pcm_mono[5] == -32768
+        assert pcm_mono[6] == 32767 && pcm_mono[8] == -32768
+        assert pcm_mono[10] == 0
+
+        let left: Vec<f32> = [0.5, -0.5]
+        let right: Vec<f32> = [-0.5, 0.5]
+        let pcm_pl = convert_float32_to_pcm16_interleaved(left, .Some(right), 2, 2, true)
+        assert pcm_pl.len() == 4
+        assert pcm_pl[0] > 16000 && pcm_pl[1] < -16000
+        assert pcm_pl[2] < -16000 && pcm_pl[3] > 16000
+
+        if opus_available() {
+            let enc = OpusEncoder.open(OPUS_DEFAULT_SAMPLE_RATE, OPUS_DEFAULT_CHANNELS, OPUS_DEFAULT_BITRATE_BPS) catch {
+                AudioError { message, .. } => {
+                    fail_msg("opus open failed despite available: $message")
+                    return
+                }
+            }
+            let silence: Vec<u8> = Vec.filled(AUDIO_FRAME_PCM_BYTES, 0)
+            let pkt = enc.encode(silence) catch {
+                AudioError { message, .. } => {
+                    enc.close()
+                    fail_msg("opus encode failed: $message")
+                    return
+                }
+            }
+            enc.close()
+            assert pkt.len() > 0
+        } else {
+            let open_res = try {
+                let enc = OpusEncoder.open(OPUS_DEFAULT_SAMPLE_RATE, OPUS_DEFAULT_CHANNELS, OPUS_DEFAULT_BITRATE_BPS)?
+                enc.close()
+            }
+            assert open_res.is_err()
+        }
+    }
+}
+
+test "adaptive scale step down and settle" {
+    let (sw, sh) = compute_adaptive_step_down_dims(3024, 1964)
+    assert sw == 2560
+    assert sh == 1664
+    let ctrl = AdaptiveScaleController.new(AdaptiveScaleConfig {
+        native_width: 3024,
+        native_height: 1964,
+    })
+    assert !ctrl.observe_encode(0, 9.0, 60.0, true).changed
+    assert !ctrl.observe_encode(10, 9.0, 60.0, true).changed
+    assert !ctrl.observe_encode(20, 9.0, 60.0, true).changed
+    let down = ctrl.observe_encode(30, 9.0, 60.0, true)
+    assert down.changed && down.scaled_down && down.width == 2560 && down.height == 1664
+    assert !ctrl.observe_idle(100).changed
+    let up = ctrl.observe_idle(300)
+    assert up.changed && !up.scaled_down && up.width == 3024 && up.height == 1964
+    assert ctrl.stats().switches == 2
+}
+
+test "doctor read only report on apple silicon" {
+    provide { CaptureNative, std.sys.Host } {
+        let rep = run_doctor()
+        let text = format_doctor_report(rep)
+        std.sys.Stdio.eprintln(text)
+        assert rep.ready
+        if is_macos() {
+            assert rep.metal_available
+            assert !rep.metal_device.is_empty()
+            assert rep.retina_width > 0
+            assert rep.retina_height > 0
+        }
+    }
+}
+
+test "codec_info_for_stream dynamic ITU-T levels and input bounds" {
+    let ci_1080_hevc444 = codec_info_for_stream(.Hevc, .Yuv444, 1920, 1080, 60)
+    assert ci_1080_hevc444.codec_string == "hvc1.4.10.L123.90"
+    assert ci_1080_hevc444.profile == "hevc444-hw"
+
+    let ci_720_hevc444 = codec_info_for_stream(.Hevc, .Yuv444, 1280, 720, 60)
+    assert ci_720_hevc444.codec_string == "hvc1.4.10.L120.90"
+
+    let ci_1080_hevc420 = codec_info_for_stream(.Hevc, .Yuv420, 1920, 1080, 60)
+    assert ci_1080_hevc420.codec_string == "hvc1.1.6.L123.90"
+    assert ci_1080_hevc420.profile == "hevc-hw"
+
+    let ci_retina_hevc444 = codec_info_for_stream(.Hevc, .Yuv444, 3024, 1964, 60)
+    assert ci_retina_hevc444.codec_string == "hvc1.4.10.L153.90"
+
+    let ci_1080_h264 = codec_info_for_stream(.H264, .Yuv420, 1920, 1080, 60)
+    assert ci_1080_h264.codec_string == "avc1.64002A"
+    assert ci_1080_h264.profile == "high-hw"
+
+    let ci_720_h264_444 = codec_info_for_stream(.H264, .Yuv444, 1280, 720, 60)
+    assert ci_720_h264_444.codec_string == "avc1.F40028"
+    assert ci_720_h264_444.profile == "high444-hw"
+
+    provide { CaptureNative } {
+        let small_demo = try {
+            let d = DemoCapture.open(32, 32, 60, .Bgra, false)?
+            d.close()
+        }
+        assert small_demo.is_err()
+
+        let odd_demo = try {
+            let d = DemoCapture.open(129, 128, 60, .Nv12, false)?
+            d.close()
+        }
+        assert odd_demo.is_err()
+
+        if is_macos() {
+            let cfg = EncoderConfig {
+                width: 640,
+                height: 360,
+                fps: 60,
+                codec: .Hevc,
+                chroma: .Yuv444,
+                bitrate_kbps: 4000,
+                max_bitrate_kbps: 6000,
+                low_latency: true,
+            }
+            let enc = VideoEncoder.open(cfg) catch {
+                EncoderError { message, .. } => {
+                    fail_msg("open failed: $message")
+                    return
+                }
+            }
+            assert enc.codec_info().codec_string == "hvc1.4.10.L120.90"
+            let tiny: Vec<u8> = Vec.filled(64, 0)
+            let bad_stride = try { enc.encode_bgra(tiny, 16, 0, true)? }
+            assert bad_stride.is_err()
+            let bad_buf = try { enc.encode_bgra(tiny, 640 * 4, 0, true)? }
+            assert bad_buf.is_err()
+            enc.close()
+        }
+    }
+}

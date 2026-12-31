@@ -1,0 +1,495 @@
+namespace rhage.capture_macos
+
+pub const VT_CODEC_H264: i32 = 0
+pub const VT_CODEC_HEVC: i32 = 1
+pub const VT_CHROMA_420: i32 = 0
+pub const VT_CHROMA_444: i32 = 1
+
+pub const DEFAULT_BITRATE_KBPS: i32 = 8000
+pub const DEFAULT_MAX_BITRATE_KBPS: i32 = 12000
+pub const DEFAULT_FPS: i32 = 60
+
+pub const FOURCC_444F: u32 = (0x34u32 << 24) | (0x34u32 << 16) | (0x34u32 << 8) | 0x66u32
+pub const FOURCC_444V: u32 = (0x34u32 << 24) | (0x34u32 << 16) | (0x34u32 << 8) | 0x76u32
+pub const FOURCC_420F: u32 = (0x34u32 << 24) | (0x32u32 << 16) | (0x30u32 << 8) | 0x66u32
+pub const FOURCC_BGRA: u32 = (0x42u32 << 24) | (0x47u32 << 16) | (0x52u32 << 8) | 0x41u32
+
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264
+    Hevc
+}
+
+@derive(Copy, Eq, Show)
+pub enum Chroma {
+    Yuv420
+    Yuv444
+}
+
+pub fn Codec.to_raw(c: Codec) -> i32 {
+    match c {
+        .H264 => VT_CODEC_H264
+        .Hevc => VT_CODEC_HEVC
+    }
+}
+
+pub fn Chroma.to_raw(c: Chroma) -> i32 {
+    match c {
+        .Yuv420 => VT_CHROMA_420
+        .Yuv444 => VT_CHROMA_444
+    }
+}
+
+@derive(Copy)
+pub struct EncoderConfig {
+    pub width: i32
+    pub height: i32
+    pub fps: i32 = 60
+    pub codec: Codec = .Hevc
+    pub chroma: Chroma = .Yuv444
+    pub bitrate_kbps: i32 = 8000
+    pub max_bitrate_kbps: i32 = 12000
+    pub low_latency: bool = true
+}
+
+pub struct CodecInfo {
+    pub codec_string: str
+    pub profile: str
+}
+
+pub fn h264_level_idc(width: i32, height: i32, fps: i32) -> u8 {
+    let w: i64 = (if width <= 0 { 1920 } else { width }).to_i64()
+    let h: i64 = (if height <= 0 { 1080 } else { height }).to_i64()
+    let f: i64 = (if fps <= 0 { 60 } else { fps }).to_i64()
+    let mb_w: i64 = (w + 15) / 16
+    let mb_h: i64 = (h + 15) / 16
+    let fs: i64 = mb_w * mb_h
+    let mbps: i64 = fs * f
+    if fs <= 8192 && mbps <= 245760 { return 0x28u8 }
+    if fs <= 8704 && mbps <= 522240 { return 0x2Au8 }
+    if fs <= 22080 && mbps <= 589824 { return 0x32u8 }
+    if fs <= 36864 && mbps <= 983040 { return 0x33u8 }
+    if fs <= 36864 && mbps <= 2073600 { return 0x34u8 }
+    if fs <= 139264 && mbps <= 4177920 { return 0x3Cu8 }
+    if fs <= 139264 && mbps <= 8355840 { return 0x3Du8 }
+    0x3Eu8
+}
+
+pub fn hevc_level_idc(width: i32, height: i32, fps: i32) -> i32 {
+    let w: i64 = (if width <= 0 { 1920 } else { width }).to_i64()
+    let h: i64 = (if height <= 0 { 1080 } else { height }).to_i64()
+    let f: i64 = (if fps <= 0 { 60 } else { fps }).to_i64()
+    let luma_ps: i64 = w * h
+    let luma_sr: i64 = luma_ps * f
+    if luma_ps <= 2228224 && luma_sr <= 66846720 { return 120 }
+    if luma_ps <= 2228224 && luma_sr <= 133693440 { return 123 }
+    if luma_ps <= 8912896 && luma_sr <= 267386880 { return 150 }
+    if luma_ps <= 8912896 && luma_sr <= 534773760 { return 153 }
+    if luma_ps <= 8912896 && luma_sr <= 1069547520 { return 156 }
+    if luma_ps <= 35651584 && luma_sr <= 1069547520 { return 180 }
+    if luma_ps <= 35651584 && luma_sr <= 2139095040 { return 183 }
+    186
+}
+
+priv fn hex_upper_byte(b: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    out.push_hex(b.to_u64(), 2, .Upper)
+    out.into_str_lossy()
+}
+
+pub fn codec_info_for_stream(codec: Codec, chroma: Chroma, width: i32, height: i32, fps: i32) -> CodecInfo {
+    match codec {
+        .Hevc => {
+            let lvl: i32 = hevc_level_idc(width, height, fps)
+            match chroma {
+                .Yuv444 => CodecInfo { codec_string: "hvc1.4.10.L$lvl.90", profile: "hevc444-hw" }
+                .Yuv420 => CodecInfo { codec_string: "hvc1.1.6.L$lvl.90", profile: "hevc-hw" }
+            }
+        }
+        .H264 => {
+            let lvl: u8 = h264_level_idc(width, height, fps)
+            let hx: str = hex_upper_byte(lvl)
+            match chroma {
+                .Yuv444 => CodecInfo { codec_string: "avc1.F400$hx", profile: "high444-hw" }
+                .Yuv420 => CodecInfo { codec_string: "avc1.6400$hx", profile: "high-hw" }
+            }
+        }
+    }
+}
+
+pub fn codec_info(codec: Codec, chroma: Chroma) -> CodecInfo {
+    match (codec, chroma) {
+        (.H264, .Yuv420) => CodecInfo { codec_string: "avc1.640028", profile: "high-hw" }
+        (.H264, .Yuv444) => CodecInfo { codec_string: "avc1.F40033", profile: "high444-hw" }
+        (.Hevc, .Yuv420) => CodecInfo { codec_string: "hvc1.1.6.L120.90", profile: "hevc-hw" }
+        (.Hevc, .Yuv444) => CodecInfo { codec_string: "hvc1.4.10.L120.90", profile: "hevc444-hw" }
+    }
+}
+
+pub struct EncoderError {
+    pub code: i32
+    pub message: str
+}
+
+pub struct EncodedFrame {
+    pub data: Vec<u8>
+    pub is_keyframe: bool
+    pub is_444: bool
+    pub encode_us: u32
+    pub bitrate_kbps: i32
+    pub pts_us: u64
+}
+
+pub struct Chroma444Probe {
+    pub codec: Codec
+    pub create_status: i32
+    pub profile_status: i32
+    pub max_delay_status: i32
+    pub prepare_status: i32
+    pub encode_status: i32
+    pub using_hardware: bool
+    pub sps_profile_idc: i32
+    pub sps_chroma_idc: i32
+    pub encoder_id: str
+}
+
+pub fn Chroma444Probe.supports_true_444(p: Chroma444Probe) -> bool {
+    p.create_status == 0 && p.profile_status == 0 && p.encode_status == 0 && p.using_hardware && p.sps_chroma_idc == 3
+}
+
+@derive(Copy)
+pub struct SpsReorderInfo {
+    pub found_sps: bool
+    pub has_bitstream_restriction: bool
+    pub max_num_reorder_frames: i32
+}
+
+@derive(Copy)
+pub struct SpsChromaInfo {
+    pub found_sps: bool
+    pub profile_idc: i32
+    pub chroma_idc: i32
+}
+
+pub fn metal_available() -> bool needs { CaptureNative } {
+    CaptureNative.metal_prep_available() != 0
+}
+
+pub fn metal_device_name() -> str needs { CaptureNative } {
+    let buf: Vec<u8> = Vec.filled(128, 0)
+    let n = CaptureNative.vt_pixel_buffer_copy_device_name(mut buf.items.slice_mut(0, 128), 128)
+    decode_c_buf_str(buf, n)
+}
+
+fn decode_probe(codec: Codec, raw: RawVtProbeResult) -> Chroma444Probe {
+    Chroma444Probe {
+        codec,
+        create_status: raw.create_status,
+        profile_status: raw.profile_status,
+        max_delay_status: raw.max_delay_status,
+        prepare_status: raw.prepare_status,
+        encode_status: raw.encode_status,
+        using_hardware: raw.using_hw != 0,
+        sps_profile_idc: raw.sps_profile_idc,
+        sps_chroma_idc: raw.sps_chroma_idc,
+        encoder_id: decode_c_buf_str(raw.encoder_id, 128),
+    }
+}
+
+pub fn probe_chroma444(codec: Codec) -> Chroma444Probe needs { CaptureNative } {
+    let raw: RawVtProbeResult = RawVtProbeResult {
+        create_status: 0,
+        profile_status: 0,
+        max_delay_status: 0,
+        prepare_status: 0,
+        encode_status: 0,
+        using_hw: 0,
+        sps_profile_idc: -1,
+        sps_chroma_idc: -1,
+        encoder_id: [0; 128],
+    }
+    CaptureNative.vt_probe_chroma444(codec.to_raw(), mut raw)
+    decode_probe(codec, raw)
+}
+
+pub fn probe_chroma444_fmt(codec: Codec, fourcc: u32) -> Chroma444Probe needs { CaptureNative } {
+    let raw: RawVtProbeResult = RawVtProbeResult {
+        create_status: 0,
+        profile_status: 0,
+        max_delay_status: 0,
+        prepare_status: 0,
+        encode_status: 0,
+        using_hw: 0,
+        sps_profile_idc: -1,
+        sps_chroma_idc: -1,
+        encoder_id: [0; 128],
+    }
+    CaptureNative.vt_probe_chroma444_fmt(codec.to_raw(), fourcc, mut raw)
+    decode_probe(codec, raw)
+}
+
+pub fn patch_h264_sps_zero_reorder(nalu: [u8]) -> Option<Vec<u8>> needs { CaptureNative } {
+    if nalu.len() == 0 { return .None }
+    let cap: u64 = nalu.len() + 64
+    let out: Vec<u8> = Vec.filled(cap, 0)
+    let written = CaptureNative.vt_patch_h264_sps_zero_reorder(
+        nalu,
+        std.ffi.CSize.from_u64(nalu.len()),
+        mut out.items.slice_mut(0, cap),
+        std.ffi.CSize.from_u64(cap),
+    ).to_u64()
+    if written == 0 { return .None }
+    out.truncate(written)
+    .Some(out)
+}
+
+pub fn verify_h264_sps_zero_reorder(annex_b: [u8]) -> SpsReorderInfo needs { CaptureNative } {
+    let has_restr: i32 = 0
+    let max_reorder: i32 = -1
+    let found = CaptureNative.vt_h264_sps_zero_reorder_info(
+        annex_b,
+        std.ffi.CSize.from_u64(annex_b.len()),
+        mut has_restr,
+        mut max_reorder,
+    )
+    SpsReorderInfo {
+        found_sps: found != 0,
+        has_bitstream_restriction: has_restr != 0,
+        max_num_reorder_frames: max_reorder,
+    }
+}
+
+pub fn parse_sps_chroma_idc(annex_b: [u8], codec: Codec) -> SpsChromaInfo needs { CaptureNative } {
+    let prof: i32 = -1
+    let chroma: i32 = -1
+    let found = CaptureNative.vt_find_sps_chroma_idc(
+        annex_b,
+        std.ffi.CSize.from_u64(annex_b.len()),
+        codec.to_raw(),
+        mut prof,
+        mut chroma,
+    )
+    SpsChromaInfo {
+        found_sps: found != 0,
+        profile_idc: prof,
+        chroma_idc: chroma,
+    }
+}
+
+pub fn has_annexb_start_code(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1
+}
+
+pub linear struct VideoEncoder {
+    priv handle: RawVtEncoder
+    priv cfg: EncoderConfig
+    priv using_hw: bool
+    priv max_delay_status: i32
+    priv cur_bitrate_kbps: i32
+    priv encoder_id: str
+}
+
+pub fn VideoEncoder.open(cfg: EncoderConfig) -> VideoEncoder needs { CaptureNative } fails { EncoderError } {
+    if cfg.width <= 0 || cfg.height <= 0 {
+        fail EncoderError { code: -50, message: "invalid encoder dimensions ${cfg.width}x${cfg.height}" }
+    }
+    let fps = if cfg.fps > 0 { cfg.fps } else { DEFAULT_FPS }
+    let bitrate = if cfg.bitrate_kbps > 0 { cfg.bitrate_kbps } else { DEFAULT_BITRATE_KBPS }
+    let max_br = if cfg.max_bitrate_kbps > 0 { cfg.max_bitrate_kbps } else { (bitrate * 3) / 2 }
+    let low_lat: i32 = if cfg.low_latency { 1 } else { 0 }
+    let status: i32 = 0
+    let maybe_h = CaptureNative.vt_encoder_create(
+        cfg.width,
+        cfg.height,
+        fps,
+        cfg.codec.to_raw(),
+        cfg.chroma.to_raw(),
+        bitrate,
+        max_br,
+        low_lat,
+        mut status,
+    )
+    let .Some(handle) = maybe_h else {
+        fail EncoderError { code: status, message: "VTCompressionSessionCreate failed (OSStatus=$status)" }
+    }
+    let id_buf: Vec<u8> = Vec.filled(128, 0)
+    let id_len = CaptureNative.vt_encoder_copy_id(handle, mut id_buf.items.slice_mut(0, 128), 128)
+    let id_str = if id_len > 0 { decode_c_buf_str(id_buf, id_len.to_u64()) } else { "" }
+    let eff_cfg = EncoderConfig { fps, bitrate_kbps: bitrate, max_bitrate_kbps: max_br, ..cfg }
+    VideoEncoder {
+        handle,
+        cfg: eff_cfg,
+        using_hw: CaptureNative.vt_encoder_using_hardware(handle) != 0,
+        max_delay_status: CaptureNative.vt_encoder_max_delay_status(handle),
+        cur_bitrate_kbps: bitrate,
+        encoder_id: id_str,
+    }
+}
+
+pub fn VideoEncoder.using_hardware(e: VideoEncoder) -> bool { e.using_hw }
+pub fn VideoEncoder.codec(e: VideoEncoder) -> Codec { e.cfg.codec }
+pub fn VideoEncoder.chroma(e: VideoEncoder) -> Chroma { e.cfg.chroma }
+pub fn VideoEncoder.max_delay_status(e: VideoEncoder) -> i32 { e.max_delay_status }
+pub fn VideoEncoder.encoder_id(e: VideoEncoder) -> str { e.encoder_id.clone() }
+pub fn VideoEncoder.codec_info(e: VideoEncoder) -> CodecInfo {
+    codec_info_for_stream(e.cfg.codec, e.cfg.chroma, e.cfg.width, e.cfg.height, e.cfg.fps)
+}
+
+pub fn VideoEncoder.backend(e: VideoEncoder) -> str {
+    if e.using_hw { "videotoolbox-hw" } else { "videotoolbox-sw" }
+}
+
+pub fn VideoEncoder.update_rate(mut e: VideoEncoder, bitrate_kbps: i32, max_bitrate_kbps: i32, quality: f32) needs { CaptureNative } fails { EncoderError } {
+    let br = if bitrate_kbps > 0 { bitrate_kbps } else { e.cfg.bitrate_kbps }
+    let max_br = if max_bitrate_kbps > 0 { max_bitrate_kbps } else { (br * 3) / 2 }
+    let rc = CaptureNative.vt_encoder_update_rate(e.handle, br, max_br, quality)
+    if rc != 0 {
+        fail EncoderError { code: rc, message: "VTSessionSetProperty rate update failed (OSStatus=$rc)" }
+    }
+    e.cur_bitrate_kbps = br
+}
+
+priv fn encode_pb_with_cap(
+    handle: RawVtEncoder,
+    pb: RawPixelBuffer,
+    pts_us: u64,
+    force_idr: i32,
+    cap: u64,
+    is_444: bool,
+    bitrate_kbps: i32,
+) -> Option<EncodedFrame> needs { CaptureNative } fails { EncoderError } {
+    let out: Vec<u8> = Vec.filled(cap, 0)
+    let is_key: i32 = 0
+    let enc_us: u32 = 0
+    let status: i32 = 0
+    let rc = CaptureNative.vt_encoder_encode_pb_into(
+        handle,
+        pb,
+        pts_us,
+        force_idr,
+        mut out.items.slice_mut(0, cap),
+        cap.to_i32(),
+        mut is_key,
+        mut enc_us,
+        mut status,
+    )
+    if rc == -2 && status > cap.to_i32() {
+        fail EncoderError { code: -2, message: "encoded frame exceeds buffer cap (need=$status)" }
+    }
+    if rc < 0 {
+        fail EncoderError { code: status, message: "VideoToolbox encode failed (rc=$rc OSStatus=$status)" }
+    }
+    if rc == 0 {
+        return .None
+    }
+    out.truncate(rc.to_u64())
+    .Some(EncodedFrame {
+        data: out,
+        is_keyframe: is_key != 0,
+        is_444,
+        encode_us: enc_us,
+        bitrate_kbps,
+        pts_us,
+    })
+}
+
+pub fn VideoEncoder.encode_pixel_buffer(e: VideoEncoder, pb: RawPixelBuffer, pts_us: u64, force_idr: bool) -> Option<EncodedFrame> needs { CaptureNative } fails { EncoderError } {
+    let f_idr: i32 = if force_idr { 1 } else { 0 }
+    encode_pb_with_cap(
+        e.handle,
+        pb,
+        pts_us,
+        f_idr,
+        4 * 1024 * 1024,
+        e.cfg.chroma is .Yuv444,
+        e.cur_bitrate_kbps,
+    )?
+}
+
+pub fn VideoEncoder.encode_bgra(e: VideoEncoder, bgra: [u8], stride: i32, pts_us: u64, force_idr: bool) -> Option<EncodedFrame> needs { CaptureNative } fails { EncoderError } {
+    let min_stride: i32 = e.cfg.width * 4
+    let eff_stride = if stride > 0 { stride } else { min_stride }
+    if eff_stride < min_stride {
+        fail EncoderError { code: -50, message: "BGRA stride too small (got=$eff_stride need>=$min_stride)" }
+    }
+    let min_bytes: u64 = eff_stride.to_u64() * e.cfg.height.to_u64()
+    if bgra.len() < min_bytes {
+        fail EncoderError { code: -50, message: "BGRA buffer too small (got=${bgra.len()} need>=$min_bytes)" }
+    }
+    let cap: u64 = 4 * 1024 * 1024
+    let out: Vec<u8> = Vec.filled(cap, 0)
+    let is_key: i32 = 0
+    let enc_us: u32 = 0
+    let status: i32 = 0
+    let f_idr: i32 = if force_idr { 1 } else { 0 }
+    let rc = CaptureNative.vt_encoder_encode_bgra_into(
+        e.handle,
+        bgra,
+        eff_stride,
+        pts_us,
+        f_idr,
+        mut out.items.slice_mut(0, cap),
+        cap.to_i32(),
+        mut is_key,
+        mut enc_us,
+        mut status,
+    )
+    if rc < 0 {
+        fail EncoderError { code: status, message: "VideoToolbox BGRA encode failed (rc=$rc OSStatus=$status)" }
+    }
+    if rc == 0 {
+        return .None
+    }
+    out.truncate(rc.to_u64())
+    .Some(EncodedFrame {
+        data: out,
+        is_keyframe: is_key != 0,
+        is_444: e.cfg.chroma is .Yuv444,
+        encode_us: enc_us,
+        bitrate_kbps: e.cur_bitrate_kbps,
+        pts_us,
+    })
+}
+
+pub fn VideoEncoder.close(move e: VideoEncoder) needs { CaptureNative } {
+    let VideoEncoder { handle, .. } = e
+    CaptureNative.vt_encoder_destroy(handle)
+}
+
+pub linear struct MetalScaler {
+    priv handle: RawMetalScaler
+    priv dst_width: i32
+    priv dst_height: i32
+    priv dst_chroma: Chroma
+}
+
+pub fn MetalScaler.open(dst_width: i32, dst_height: i32, chroma: Chroma) -> MetalScaler needs { CaptureNative } fails { EncoderError } {
+    if !metal_available() {
+        fail EncoderError { code: -1, message: "Metal GPU device unavailable" }
+    }
+    let fmt: i32 = if chroma is .Yuv444 { 2 } else { 1 }
+    let maybe_h = CaptureNative.metal_scaler_create(dst_width, dst_height, fmt)
+    let .Some(handle) = maybe_h else {
+        fail EncoderError { code: -1, message: "metal_scaler_create failed (${dst_width}x${dst_height})" }
+    }
+    MetalScaler { handle, dst_width, dst_height, dst_chroma: chroma }
+}
+
+pub fn MetalScaler.convert_raw(s: MetalScaler, src_pb: RawPixelBuffer) -> (RawPixelBuffer, u32) needs { CaptureNative } fails { EncoderError } {
+    let us: u32 = 0
+    let maybe_pb = CaptureNative.metal_scaler_convert(s.handle, src_pb, mut us)
+    let .Some(pb) = maybe_pb else {
+        fail EncoderError { code: -1, message: "metal_scaler_convert failed" }
+    }
+    (pb, us)
+}
+
+pub fn MetalScaler.dst_width(s: MetalScaler) -> i32 { s.dst_width }
+pub fn MetalScaler.dst_height(s: MetalScaler) -> i32 { s.dst_height }
+pub fn MetalScaler.dst_chroma(s: MetalScaler) -> Chroma { s.dst_chroma }
+
+pub fn MetalScaler.close(move s: MetalScaler) needs { CaptureNative } {
+    let MetalScaler { handle, .. } = s
+    CaptureNative.metal_scaler_destroy(handle)
+}

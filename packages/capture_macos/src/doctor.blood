@@ -1,0 +1,176 @@
+namespace rhage.capture_macos
+
+@derive(Copy, Eq, Show)
+pub enum CheckStatus {
+    Pass
+    Warn
+    Fail
+    Skip
+}
+
+pub fn CheckStatus.label(s: CheckStatus) -> str {
+    match s {
+        .Pass => "PASS"
+        .Warn => "WARN"
+        .Fail => "FAIL"
+        .Skip => "SKIP"
+    }
+}
+
+pub struct DoctorCheck {
+    pub name: str
+    pub status: CheckStatus
+    pub detail: str
+}
+
+pub struct DoctorReport {
+    pub is_macos: bool
+    pub metal_available: bool
+    pub metal_device: str
+    pub retina_width: i32
+    pub retina_height: i32
+    pub screen_recording: bool
+    pub accessibility: bool
+    pub opus_available: bool
+    pub checks: Vec<DoctorCheck>
+    pub ready: bool
+}
+
+priv fn probe_vt_encoder_check(move label: str, codec: Codec, chroma: Chroma) -> DoctorCheck needs { CaptureNative } {
+    let probe_w: i32 = 1280
+    let probe_h: i32 = 720
+    let probe_fps: i32 = 60
+    let cfg = EncoderConfig {
+        width: probe_w,
+        height: probe_h,
+        fps: probe_fps,
+        codec,
+        chroma,
+        bitrate_kbps: 6000,
+        max_bitrate_kbps: 9000,
+        low_latency: true,
+    }
+    let enc = VideoEncoder.open(cfg) catch {
+        EncoderError { message, .. } => {
+            return DoctorCheck { name: label, status: .Fail, detail: "init failed: $message" }
+        }
+    }
+    let cap = DemoCapture.open_for_chroma(probe_w, probe_h, probe_fps, chroma) catch {
+        CaptureError { message, .. } => {
+            enc.close()
+            return DoctorCheck { name: label, status: .Fail, detail: "synthetic pool failed: $message" }
+        }
+    }
+    let pb = cap.next_frame(0) catch {
+        CaptureError { message, .. } => {
+            cap.close()
+            enc.close()
+            return DoctorCheck { name: label, status: .Fail, detail: "synthetic frame failed: $message" }
+        }
+    }
+    let res = enc.encode_pixel_buffer(pb.handle(), 0, true) catch {
+        EncoderError { message, .. } => {
+            pb.release()
+            cap.close()
+            enc.close()
+            return DoctorCheck { name: label, status: .Fail, detail: "encode IDR failed: $message" }
+        }
+    }
+    let hw = enc.using_hardware()
+    let id = enc.encoder_id()
+    let info = enc.codec_info()
+    pb.release()
+    cap.close()
+    enc.close()
+    let .Some(frame) = res else {
+        return DoctorCheck { name: label, status: .Fail, detail: "encoder dropped IDR frame" }
+    }
+    let st: CheckStatus = if hw { .Pass } else { .Warn }
+    DoctorCheck {
+        name: label,
+        status: st,
+        detail: "hw=$hw ($id) codec=${info.codec_string} IDR=${frame.data.len()} B in ${frame.encode_us} us",
+    }
+}
+
+pub fn run_doctor() -> DoctorReport needs { CaptureNative } {
+    let mac = is_macos()
+    let metal_ok = metal_available()
+    let metal_dev = if metal_ok { metal_device_name() } else { "" }
+    let (rw, rh) = main_display_pixel_size()
+    let sr = preflight_screen_capture()
+    let ax = preflight_accessibility()
+    let opus_ok = opus_available()
+    let checks: Vec<DoctorCheck> = []
+
+    if metal_ok {
+        checks.push(DoctorCheck { name: "Metal GPU Device", status: .Pass, detail: metal_dev.clone() })
+    } else {
+        checks.push(DoctorCheck { name: "Metal GPU Device", status: if mac { .Fail } else { .Skip }, detail: "unavailable" })
+    }
+
+    if mac {
+        checks.push(probe_vt_encoder_check("VideoToolbox HW H.264 4:2:0", .H264, .Yuv420))
+        checks.push(probe_vt_encoder_check("VideoToolbox HW HEVC 4:2:0", .Hevc, .Yuv420))
+        let p444 = probe_chroma444(.Hevc)
+        if p444.supports_true_444() {
+            let chk = probe_vt_encoder_check("VideoToolbox HW HEVC 4:4:4", .Hevc, .Yuv444)
+            checks.push(DoctorCheck {
+                name: chk.name,
+                status: chk.status,
+                detail: "SPS chroma_format_idc=3, ${chk.detail}",
+            })
+        } else {
+            checks.push(DoctorCheck {
+                name: "VideoToolbox HW HEVC 4:4:4",
+                status: .Warn,
+                detail: "unavailable (hw=${p444.using_hardware} profile=${p444.profile_status} encode=${p444.encode_status} sps_chroma_idc=${p444.sps_chroma_idc})",
+            })
+        }
+        checks.push(DoctorCheck { name: "Display Retina Resolution", status: .Pass, detail: "${rw}x${rh} backing pixels" })
+        checks.push(DoctorCheck {
+            name: "TCC Screen Recording (read-only)",
+            status: if sr { .Pass } else { .Warn },
+            detail: if sr { "granted" } else { "not granted (use DemoCapture or enable in System Settings)" },
+        })
+        checks.push(DoctorCheck {
+            name: "TCC Accessibility (read-only)",
+            status: if ax { .Pass } else { .Warn },
+            detail: if ax { "granted" } else { "not granted (view-only unaffected)" },
+        })
+    } else {
+        checks.push(DoctorCheck { name: "VideoToolbox", status: .Skip, detail: "macOS-only" })
+    }
+
+    checks.push(DoctorCheck {
+        name: "libopus (dlopen)",
+        status: if opus_ok { .Pass } else { .Warn },
+        detail: if opus_ok { "available" } else { "not found (PCM16 fallback active)" },
+    })
+
+    let ready = loop (i: u64 = 0, ok: bool = true) {
+        if i >= checks.len() { break ok }
+        if checks[i].status is .Fail { break false }
+        continue(i + 1, ok)
+    }
+    DoctorReport {
+        is_macos: mac,
+        metal_available: metal_ok,
+        metal_device: metal_dev,
+        retina_width: rw,
+        retina_height: rh,
+        screen_recording: sr,
+        accessibility: ax,
+        opus_available: opus_ok,
+        checks,
+        ready,
+    }
+}
+
+pub fn format_doctor_report(rep: DoctorReport) -> str {
+    let out = "rhage capture_macos doctor (macos=${rep.is_macos}, ready=${rep.ready})\n"
+    for c in rep.checks {
+        out.push("[${c.status.label()}] ${c.name}: ${c.detail}\n")
+    }
+    out
+}

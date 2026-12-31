@@ -1,0 +1,49 @@
+Package {
+    name: "rhage_capture_macos"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs, .Net, .Process, .Env, .Clock]
+    test_caps: [.Fs, .Net, .Process, .Env, .Clock, .Stdio, .Random, .Tty, .Db, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "metal_*",
+            "vt_*",
+            "sck_*",
+            "cg_*",
+            "pulse_darwin_*",
+            "rhage_darwin_opus_*",
+        ]
+        macos: Link {
+            c_sources: [
+                "native/metal_prep_darwin.m",
+                "native/vt_encoder_darwin.m",
+                "native/demo_capture.m",
+                "native/sck_capture_darwin.m",
+                "native/input_darwin.m",
+                "native/cursor_darwin.m",
+                "native/clipboard_darwin.m",
+                "native/opus_darwin.c",
+            ]
+            include_dirs: ["native"]
+            c_flags: ["-O3", "-fobjc-arc"]
+            frameworks: [
+                "ScreenCaptureKit",
+                "Metal",
+                "VideoToolbox",
+                "CoreMedia",
+                "CoreVideo",
+                "CoreGraphics",
+                "AppKit",
+                "Foundation",
+                "ApplicationServices",
+                "IOSurface",
+                "AudioToolbox",
+            ]
+        }
+        linux: Link {
+            c_sources: ["native/macos_stubs.c"]
+            include_dirs: ["native"]
+            c_flags: ["-O2"]
+        }
+    }
+}

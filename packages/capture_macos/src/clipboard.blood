@@ -1,0 +1,94 @@
+namespace rhage.capture_macos
+
+pub const MAX_CLIPBOARD_BYTES: u64 = 1_048_576
+
+pub struct ClipboardError {
+    pub message: str
+}
+
+pub fn truncate_clipboard_utf8(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0 || s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let prefix: view str = s[0..cut]
+    prefix.to_owned()
+}
+
+pub fn pasteboard_change_count() -> i64 needs { CaptureNative } {
+    CaptureNative.pulse_darwin_pasteboard_change_count()
+}
+
+pub fn pasteboard_read_string(max_bytes: u64) -> str needs { CaptureNative } fails { ClipboardError } {
+    let cap = if max_bytes > 0 && max_bytes <= MAX_CLIPBOARD_BYTES { max_bytes } else { MAX_CLIPBOARD_BYTES }
+    let buf: Vec<u8> = Vec.filled(cap, 0)
+    let n = CaptureNative.pulse_darwin_pasteboard_read_into(mut buf.items.slice_mut(0, cap), cap.to_i32())
+    if n < 0 {
+        fail ClipboardError { message: "NSPasteboard read failed" }
+    }
+    if n == 0 { return "" }
+    let len = n.to_u64()
+    std.text.from_utf8_slice(buf[0..len]) catch {
+        std.Malformed { .. } => fail ClipboardError { message: "NSPasteboard returned invalid UTF-8" }
+    }
+}
+
+pub fn pasteboard_write_string(text: str) needs { CaptureNative } fails { ClipboardError } {
+    let clipped = truncate_clipboard_utf8(text, MAX_CLIPBOARD_BYTES)
+    let bytes = std.bytes.of_str(clipped)
+    let rc = CaptureNative.pulse_darwin_pasteboard_write_string(bytes, bytes.len().to_i32())
+    if rc != 0 {
+        fail ClipboardError { message: "NSPasteboard write failed" }
+    }
+}
+
+pub struct MemoryClipboard {
+    priv text: str
+    priv change_count: i64
+}
+
+pub fn MemoryClipboard.new() -> MemoryClipboard {
+    MemoryClipboard { text: "", change_count: 0 }
+}
+
+pub fn MemoryClipboard.read(m: MemoryClipboard) -> str { m.text.clone() }
+pub fn MemoryClipboard.change_count(m: MemoryClipboard) -> i64 { m.change_count }
+
+pub fn MemoryClipboard.write(mut m: MemoryClipboard, text: str) {
+    m.text = truncate_clipboard_utf8(text, MAX_CLIPBOARD_BYTES)
+    m.change_count += 1
+}
+
+pub struct ClipboardSync {
+    priv has_count: bool
+    priv last_count: i64
+    priv last_text: str
+}
+
+pub fn ClipboardSync.new() -> ClipboardSync {
+    ClipboardSync { has_count: false, last_count: 0, last_text: "" }
+}
+
+pub fn ClipboardSync.seed(mut s: ClipboardSync, count: i64) {
+    s.last_count = count
+    s.has_count = true
+}
+
+pub fn ClipboardSync.poll_memory(mut s: ClipboardSync, mem: MemoryClipboard) -> Option<str> {
+    let cnt = mem.change_count()
+    if s.has_count && cnt == s.last_count { return .None }
+    let text = truncate_clipboard_utf8(mem.read(), MAX_CLIPBOARD_BYTES)
+    s.last_count = cnt
+    s.has_count = true
+    if text.is_empty() || text == s.last_text { return .None }
+    s.last_text = text.clone()
+    .Some(text)
+}
+
+pub fn ClipboardSync.write_memory(mut s: ClipboardSync, mut mem: MemoryClipboard, text: str) -> bool {
+    let clipped = truncate_clipboard_utf8(text, MAX_CLIPBOARD_BYTES)
+    mem.write(clipped)
+    let changed = !clipped.is_empty() && clipped != s.last_text
+    s.last_text = clipped
+    s.last_count = mem.change_count()
+    s.has_count = true
+    changed
+}

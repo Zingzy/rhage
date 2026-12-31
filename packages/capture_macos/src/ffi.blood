@@ -1,0 +1,163 @@
+namespace rhage.capture_macos
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawPixelBuffer { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawVtEncoder { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawMetalDemoPool { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawMetalScaler { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawCpuDemoPool { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawSckCapture { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawCgInput { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawOpusEncoder { priv raw: u64 }
+
+@repr(C)
+pub struct RawVtProbeResult {
+    pub create_status: i32
+    pub profile_status: i32
+    pub max_delay_status: i32
+    pub prepare_status: i32
+    pub encode_status: i32
+    pub using_hw: i32
+    pub sps_profile_idc: i32
+    pub sps_chroma_idc: i32
+    pub encoder_id: [u8; 128]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawSckCapturedFrame {
+    pub pixel_buffer: u64
+    pub width: i32
+    pub height: i32
+    pub grab_us: u32
+    pub dirty_pct: f32
+    pub dirty_rects: i32
+    pub has_dirty: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawDarwinCursor {
+    pub hot_x: u16
+    pub hot_y: u16
+    pub width: u16
+    pub height: u16
+    pub rgba_len: u32
+}
+
+pub fn RawPixelBuffer.is_null(pb: RawPixelBuffer) -> bool { pb.raw == 0 }
+pub fn RawPixelBuffer.addr(pb: RawPixelBuffer) -> u64 { pb.raw }
+
+pub fn raw_pixel_buffer_from_addr(addr: u64) -> RawPixelBuffer {
+    RawPixelBuffer { raw: addr }
+}
+
+pub extern service CaptureNative {
+    fn metal_prep_available() -> i32 = "metal_prep_available"
+    fn metal_demo_pool_create(width: i32, height: i32, fmt_mode: i32) -> Option<RawMetalDemoPool> = "metal_demo_pool_create"
+    fn metal_demo_pool_destroy(pool: RawMetalDemoPool) = "metal_demo_pool_destroy"
+    fn metal_demo_pool_next_frame(pool: RawMetalDemoPool, frame_idx: u64, wall_unix_us: u64, mut out_gen_us: u32, mut out_gpu_us: u32) -> Option<RawPixelBuffer> = "metal_demo_pool_next_frame"
+    fn metal_scaler_create(dst_width: i32, dst_height: i32, dst_fmt_mode: i32) -> Option<RawMetalScaler> = "metal_scaler_create"
+    fn metal_scaler_destroy(scaler: RawMetalScaler) = "metal_scaler_destroy"
+    fn metal_scaler_convert(scaler: RawMetalScaler, src_pb: RawPixelBuffer, mut out_us: u32) -> Option<RawPixelBuffer> = "metal_scaler_convert"
+    fn metal_inspect_demo_frame(pb: RawPixelBuffer, @ptr mut out_barcode: [u8], mut out_chroma_delta: i32) -> i32 = "metal_inspect_demo_frame"
+    fn metal_pixel_buffer_format(pb: RawPixelBuffer) -> u32 = "metal_pixel_buffer_format"
+
+    fn vt_encoder_create(width: i32, height: i32, fps: i32, codec_type: i32, chroma_mode: i32, bitrate_kbps: i32, max_bitrate_kbps: i32, low_latency: i32, mut out_status: i32) -> Option<RawVtEncoder> = "vt_encoder_create"
+    fn vt_encoder_destroy(enc: RawVtEncoder) = "vt_encoder_destroy"
+    fn vt_encoder_using_hardware(enc: RawVtEncoder) -> i32 = "vt_encoder_using_hardware"
+    fn vt_encoder_codec_type(enc: RawVtEncoder) -> i32 = "vt_encoder_codec_type"
+    fn vt_encoder_chroma_mode(enc: RawVtEncoder) -> i32 = "vt_encoder_chroma_mode"
+    fn vt_encoder_max_delay_status(enc: RawVtEncoder) -> i32 = "vt_encoder_max_delay_status"
+    fn vt_encoder_copy_id(enc: RawVtEncoder, @ptr mut out_buf: [u8], out_cap: i32) -> i32 = "vt_encoder_copy_id"
+    fn vt_probe_chroma444(codec_type: i32, mut out: RawVtProbeResult) = "vt_probe_chroma444"
+    fn vt_probe_chroma444_fmt(codec_type: i32, pixel_format: u32, mut out: RawVtProbeResult) = "vt_probe_chroma444_fmt"
+    fn vt_patch_h264_sps_zero_reorder(@ptr nalu: [u8], nalu_len: std.ffi.CSize, @ptr mut out_nalu: [u8], out_cap: std.ffi.CSize) -> std.ffi.CSize = "vt_patch_h264_sps_zero_reorder"
+    fn vt_h264_sps_zero_reorder_info(@ptr annexb: [u8], annexb_len: std.ffi.CSize, mut out_has_restriction: i32, mut out_max_reorder_frames: i32) -> i32 = "vt_h264_sps_zero_reorder_info"
+    fn vt_find_sps_chroma_idc(@ptr annexb: [u8], annexb_len: std.ffi.CSize, codec_type: i32, mut out_profile_idc: i32, mut out_chroma_idc: i32) -> i32 = "vt_find_sps_chroma_idc"
+    fn vt_encoder_update_rate(enc: RawVtEncoder, bitrate_kbps: i32, max_bitrate_kbps: i32, quality: f32) -> i32 = "vt_encoder_update_rate"
+    fn vt_encoder_encode_pb_into(enc: RawVtEncoder, pb: RawPixelBuffer, pts_us: u64, force_idr: i32, @ptr mut out_buf: [u8], out_cap: i32, mut out_is_keyframe: i32, mut out_encode_us: u32, mut out_status: i32) -> i32 = "vt_encoder_encode_pb_into"
+    fn vt_encoder_encode_bgra_into(enc: RawVtEncoder, @ptr bgra: [u8], stride: i32, pts_us: u64, force_idr: i32, @ptr mut out_buf: [u8], out_cap: i32, mut out_is_keyframe: i32, mut out_encode_us: u32, mut out_status: i32) -> i32 = "vt_encoder_encode_bgra_into"
+    fn vt_pixel_buffer_retain(pb: RawPixelBuffer) = "vt_pixel_buffer_retain"
+    fn vt_pixel_buffer_release(pb: RawPixelBuffer) = "vt_pixel_buffer_release"
+    fn vt_pixel_buffer_copy_device_name(@ptr mut out_buf: [u8], out_cap: i32) -> u64 = "vt_pixel_buffer_copy_device_name"
+
+    fn vt_demo_pool_create_fmt(width: i32, height: i32, is_nv12: i32) -> Option<RawCpuDemoPool> = "vt_demo_pool_create_fmt"
+    fn vt_demo_pool_destroy(pool: RawCpuDemoPool) = "vt_demo_pool_destroy"
+    fn vt_demo_pool_next_frame(pool: RawCpuDemoPool, frame_idx: u64, wall_unix_us: u64, mut out_gen_us: u32) -> Option<RawPixelBuffer> = "vt_demo_pool_next_frame"
+    fn vt_demo_bgra_frame_create(width: i32, height: i32, frame_idx: u64) -> Option<RawPixelBuffer> = "vt_demo_bgra_frame_create"
+
+    fn sck_main_display_pixel_size(mut out_w: i32, mut out_h: i32) = "sck_main_display_pixel_size"
+    fn sck_capture_create_with_options(width: i32, height: i32, fps: i32, chroma_mode: i32, capture_audio: i32, hide_remote_cursor: i32, @ptr mut err_buf: [u8], err_buf_len: std.ffi.CSize) -> Option<RawSckCapture> = "sck_capture_create_with_options"
+    fn sck_capture_start(cap: RawSckCapture, @ptr mut err_buf: [u8], err_buf_len: std.ffi.CSize) -> i32 = "sck_capture_start"
+    fn sck_capture_stop(cap: RawSckCapture) = "sck_capture_stop"
+    fn sck_capture_destroy(cap: RawSckCapture) = "sck_capture_destroy"
+    fn sck_capture_width(cap: RawSckCapture) -> i32 = "sck_capture_width"
+    fn sck_capture_height(cap: RawSckCapture) -> i32 = "sck_capture_height"
+    fn sck_capture_audio_enabled(cap: RawSckCapture) -> i32 = "sck_capture_audio_enabled"
+    fn sck_capture_shows_cursor(cap: RawSckCapture) -> i32 = "sck_capture_shows_cursor"
+    fn sck_capture_wait_frame(cap: RawSckCapture, timeout_ms: i32, mut out: RawSckCapturedFrame) -> i32 = "sck_capture_wait_frame"
+    fn sck_capture_wait_audio(cap: RawSckCapture, timeout_ms: i32, @ptr mut out_pcm: [u8], out_cap: i32, mut out_ts_us: u64) -> i32 = "sck_capture_wait_audio"
+    fn sck_convert_float32_to_pcm16_interleaved(@ptr left_or_interleaved: [f32], @ptr right_planar: Option<[f32]>, num_frames: i32, src_channels: i32, non_interleaved: i32, @ptr mut out_stereo_pcm16: [i16]) -> i32 = "sck_convert_float32_to_pcm16_interleaved"
+
+    fn sck_preflight_screen_capture() -> i32 = "sck_preflight_screen_capture"
+    fn cg_preflight_accessibility() -> i32 = "cg_preflight_accessibility"
+    fn cg_input_create() -> Option<RawCgInput> = "cg_input_create"
+    fn cg_input_destroy(inp: RawCgInput) = "cg_input_destroy"
+    fn cg_input_move(inp: RawCgInput, nx: f64, ny: f64) = "cg_input_move"
+    fn cg_input_button(inp: RawCgInput, button: u8, down: i32, nx: f64, ny: f64) = "cg_input_button"
+    fn cg_input_wheel(inp: RawCgInput, dx: i32, dy: i32) = "cg_input_wheel"
+    fn cg_input_wheel_pixels(inp: RawCgInput, has_pos: i32, nx: f64, ny: f64, dx: f64, dy: f64) = "cg_input_wheel_pixels"
+    fn cg_input_key(inp: RawCgInput, keysym: u32, down: i32) = "cg_input_key"
+    fn cg_input_paste(inp: RawCgInput, utf8_text: std.ffi.CStr) = "cg_input_paste"
+    fn cg_input_release_all(inp: RawCgInput) = "cg_input_release_all"
+
+    fn pulse_darwin_capture_cursor(@ptr mut out_rgba: [u8], max_rgba: i32, mut out: RawDarwinCursor) -> i32 = "pulse_darwin_capture_cursor"
+    fn pulse_darwin_test_render_synthetic_cursor(src_w: i32, src_h: i32, pt_w: f64, pt_h: f64, hot_x: f64, hot_y: f64, premul_r: u8, premul_g: u8, premul_b: u8, alpha: u8, @ptr mut out_rgba: [u8], max_rgba: i32, mut out: RawDarwinCursor) -> i32 = "pulse_darwin_test_render_synthetic_cursor"
+
+    fn pulse_darwin_pasteboard_change_count() -> i64 = "pulse_darwin_pasteboard_change_count"
+    fn pulse_darwin_pasteboard_read_into(@ptr mut out_buf: [u8], max_bytes: i32) -> i32 = "pulse_darwin_pasteboard_read_into"
+    fn pulse_darwin_pasteboard_write_string(@ptr utf8: [u8], len: i32) -> i32 = "pulse_darwin_pasteboard_write_string"
+
+    fn rhage_opus_available() -> i32 = "rhage_darwin_opus_available"
+    fn rhage_opus_open(sample_rate: i32, channels: i32, bitrate_bps: i32) -> Option<RawOpusEncoder> = "rhage_darwin_opus_open"
+    fn rhage_opus_encode(h: RawOpusEncoder, @ptr pcm16_bytes: [u8], pcm16_len: i32, @ptr mut out: [u8], out_cap: i32) -> i32 = "rhage_darwin_opus_encode"
+    fn rhage_opus_close(h: RawOpusEncoder) = "rhage_darwin_opus_close"
+}
+
+pub fn decode_c_buf_str(buf: [u8], max_len: u64) -> str {
+    let lim = if max_len < buf.len() { max_len } else { buf.len() }
+    let end = loop (i: u64 = 0) {
+        if i >= lim { break i }
+        if buf[i] == 0 { break i }
+        continue(i + 1)
+    }
+    if end == 0 { return "" }
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+pub fn is_macos() -> bool {
+    std.os.target() is .MacOs
+}

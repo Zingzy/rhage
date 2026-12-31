@@ -1,0 +1,87 @@
+namespace rhage.capture_macos
+
+pub const OPUS_DEFAULT_SAMPLE_RATE: i32 = 48000
+pub const OPUS_DEFAULT_CHANNELS: i32 = 2
+pub const OPUS_DEFAULT_BITRATE_BPS: i32 = 96000
+pub const AUDIO_FRAME_SAMPLES: u64 = 960
+pub const AUDIO_FRAME_PCM_BYTES: u64 = 3840
+pub const AUDIO_CODEC_PCM16: u8 = 1
+pub const AUDIO_CODEC_OPUS: u8 = 2
+
+pub struct AudioError {
+    pub message: str
+}
+
+pub fn opus_available() -> bool needs { CaptureNative } {
+    CaptureNative.rhage_opus_available() != 0
+}
+
+pub fn convert_float32_to_pcm16_interleaved(
+    left_or_interleaved: [f32],
+    right_planar: Option<[f32]>,
+    num_frames: i32,
+    src_channels: i32,
+    non_interleaved: bool,
+) -> Vec<i16> needs { CaptureNative } {
+    if num_frames <= 0 || src_channels <= 0 || left_or_interleaved.len() == 0 {
+        return []
+    }
+    let out_len = num_frames.to_u64() * 2
+    let out: Vec<i16> = Vec.filled(out_len, 0)
+    let ni: i32 = if non_interleaved { 1 } else { 0 }
+    let written = CaptureNative.sck_convert_float32_to_pcm16_interleaved(
+        left_or_interleaved,
+        right_planar,
+        num_frames,
+        src_channels,
+        ni,
+        mut out.items.slice_mut(0, out_len),
+    )
+    if written <= 0 { return [] }
+    out.truncate(written.to_u64() * 2)
+    out
+}
+
+pub linear struct OpusEncoder {
+    priv handle: RawOpusEncoder
+    priv sample_rate: i32
+    priv channels: i32
+    priv bitrate_bps: i32
+}
+
+pub fn OpusEncoder.open(sample_rate: i32, channels: i32, bitrate_bps: i32) -> OpusEncoder needs { CaptureNative } fails { AudioError } {
+    let sr = if sample_rate > 0 { sample_rate } else { OPUS_DEFAULT_SAMPLE_RATE }
+    let ch = if channels > 0 { channels } else { OPUS_DEFAULT_CHANNELS }
+    let br = if bitrate_bps > 0 { bitrate_bps } else { OPUS_DEFAULT_BITRATE_BPS }
+    let maybe_h = CaptureNative.rhage_opus_open(sr, ch, br)
+    let .Some(handle) = maybe_h else {
+        fail AudioError { message: "libopus unavailable via dlopen" }
+    }
+    OpusEncoder { handle, sample_rate: sr, channels: ch, bitrate_bps: br }
+}
+
+pub fn OpusEncoder.sample_rate(e: OpusEncoder) -> i32 { e.sample_rate }
+pub fn OpusEncoder.channels(e: OpusEncoder) -> i32 { e.channels }
+pub fn OpusEncoder.bitrate_bps(e: OpusEncoder) -> i32 { e.bitrate_bps }
+
+pub fn OpusEncoder.encode(e: OpusEncoder, pcm16: [u8]) -> Vec<u8> needs { CaptureNative } fails { AudioError } {
+    let cap: u64 = 4000
+    let out: Vec<u8> = Vec.filled(cap, 0)
+    let n = CaptureNative.rhage_opus_encode(
+        e.handle,
+        pcm16,
+        pcm16.len().to_i32(),
+        mut out.items.slice_mut(0, cap),
+        cap.to_i32(),
+    )
+    if n <= 0 {
+        fail AudioError { message: "opus_encode failed (rc=$n)" }
+    }
+    out.truncate(n.to_u64())
+    out
+}
+
+pub fn OpusEncoder.close(move e: OpusEncoder) needs { CaptureNative } {
+    let OpusEncoder { handle, .. } = e
+    CaptureNative.rhage_opus_close(handle)
+}

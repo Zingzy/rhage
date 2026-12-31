@@ -1,0 +1,394 @@
+namespace rhage_proto
+
+test "v8_video_frame_0x06_roundtrip_and_errors" {
+    let hdr: V8FrameHeader = V8FrameHeader {
+        magic: WIRE_MAGIC_V8
+        flags: FLAG_V8_IS_KEY | FLAG_V8_IS_444
+        width: 1920u16
+        height: 1080u16
+        epoch: 7u32
+        frame_id: 42u32
+        server_pts_us: 0x0102_0304_0506_0708u64
+        grab_conv_us: 1234u32
+        enc_us: 5678u32
+        crf_q4: encode_crf_q4(18.5f32)
+    }
+    let payload: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x67u8, 0xF4u8]
+    let pkt: Vec<u8> = encode_v8_frame(hdr, payload.view_of())
+    assert pkt.len() == 38u64
+    assert pkt[0u64] == 0x06u8
+    assert pkt[1u64] == 0x05u8
+    assert pkt[2u64] == 0x80u8
+    assert pkt[3u64] == 0x07u8
+    assert pkt[14u64] == 0x08u8
+    assert pkt[21u64] == 0x01u8
+    assert decode_crf_q4(hdr.crf_q4) == 18.5f32
+
+    let dec: DecodedV8Frame = decode_v8_frame(pkt.view_of())?
+    assert dec.header == hdr
+    assert dec.payload.len() == 6u64
+    assert dec.payload[4u64] == 0x67u8
+
+    let bad_len: Result<V8FrameHeader, ProtoError> = try decode_v8_header(pkt.view_of()[0u64..16u64])
+    assert bad_len is .Err(.Truncated)
+    let bad: Vec<u8> = pkt.clone()
+    bad[0u64] = 0x07u8
+    let bad_magic: Result<V8FrameHeader, ProtoError> = try decode_v8_header(bad.view_of())
+    assert bad_magic is .Err(.BadMagic)
+}
+
+test "cursor_frame_0x09_roundtrip_and_validation" {
+    let rgba: Vec<u8> = Vec.filled<u8>(16u64, 0xABu8)
+    rgba[0u64] = 0xFFu8
+    let pkt: Vec<u8> = encode_cursor_frame(1u16, 1u16, 2u16, 2u16, 0u32, rgba.view_of())?
+    assert pkt.len() == 29u64
+    assert pkt[0u64] == 0x09u8
+    let dec: CursorFrame = decode_cursor_frame(pkt.view_of())?
+    assert dec.hot_x == 1u16
+    assert dec.hot_y == 1u16
+    assert dec.w == 2u16
+    assert dec.h == 2u16
+    assert dec.hash == hash_cursor_rgba(rgba.view_of())
+    assert dec.hash != 0u32
+    assert dec.rgba.len() == 16u64
+
+    let bad_dim: Result<Vec<u8>, ProtoError> = try encode_cursor_frame(0u16, 0u16, 257u16, 1u16, 0u32, [])
+    assert bad_dim is .Err(.InvalidDimensions)
+    let bad_hot: Result<Vec<u8>, ProtoError> = try encode_cursor_frame(2u16, 0u16, 2u16, 2u16, 0u32, [])
+    assert bad_hot is .Err(.HotspotOutOfBounds)
+    let bad_sz: Result<Vec<u8>, ProtoError> = try encode_cursor_frame(0u16, 0u16, 2u16, 2u16, 0u32, [1u8, 2u8])
+    assert bad_sz is .Err(.SizeMismatch)
+}
+
+test "stripe_0x53_header_roundtrip_and_multiblock" {
+    let hdr: StripeShardHeader = StripeShardHeader {
+        magic: STRIPE_MAGIC
+        flags: STRIPE_FLAG_IS_KEY | STRIPE_FLAG_PARITY | STRIPE_FLAG_UDP_FEC | STRIPE_FLAG_MULTI_BLOCK
+        k: 8u8
+        m: 4u8
+        shard_idx: 10u8
+        reserved: make_stripe_reserved(2u8, 5u8)
+        shard_len: 16u16
+        epoch: 3u32
+        frame_id: 99u32
+        orig_len: 4096u32
+    }
+    let payload: Vec<u8> = Vec.filled<u8>(16u64, 0x5Au8)
+    let pkt: Vec<u8> = encode_stripe_packet(hdr, payload.view_of())
+    assert pkt.len() == 36u64
+    let dec: DecodedStripeShard = decode_stripe_packet(pkt.view_of())?
+    assert dec.header == hdr
+    assert stripe_block_idx(dec.header) == 2u8
+    assert stripe_block_count(dec.header) == 5u8
+    assert dec.payload[0u64] == 0x5Au8
+
+    let bad_pkt: Vec<u8> = pkt.clone()
+    bad_pkt[4u64] = 12u8
+    let bad_r: Result<StripeShardHeader, ProtoError> = try decode_stripe_header(bad_pkt.view_of())
+    assert bad_r is .Err(.InvalidStripeParams)
+}
+
+test "audio_frame_0x04_pcm16_opus_and_energy" {
+    let hdr: AudioFrameHeader = AudioFrameHeader {
+        magic: AUDIO_WIRE_MAGIC
+        codec: AUDIO_CODEC_PCM16
+        channels: AUDIO_DEFAULT_CHANNELS
+        frame_ms: AUDIO_DEFAULT_FRAME_MS
+        sample_rate: AUDIO_DEFAULT_SAMPLE_RATE
+        seq: 11u32
+        server_pts_us: 987654321u64
+    }
+    let pcm: Vec<u8> = [0xE8u8, 0x03u8, 0x18u8, 0xFCu8]
+    let pkt: Vec<u8> = encode_audio_frame(hdr, pcm.view_of())?
+    assert pkt.len() == 24u64
+    assert pkt[0u64] == 0x04u8
+    assert pkt[1u64] == 1u8
+    let dec: DecodedAudioFrame = decode_audio_frame(pkt.view_of())?
+    assert dec.header == hdr
+    assert dec.payload.len() == 4u64
+    let energy: Pcm16Energy = analyze_pcm16_energy(pcm.view_of())
+    assert energy.peak == 1000i32
+    assert energy.rms > 999.0f64 && energy.rms < 1001.0f64
+
+    let opus_hdr: AudioFrameHeader = AudioFrameHeader {
+        magic: AUDIO_WIRE_MAGIC
+        codec: AUDIO_CODEC_OPUS
+        channels: 2u8
+        frame_ms: 20u8
+        sample_rate: 48000u32
+        seq: 12u32
+        server_pts_us: 987674321u64
+    }
+    let opus_pkt: Vec<u8> = encode_audio_frame(opus_hdr, [0xF8u8, 0xFFu8, 0xFEu8])?
+    let opus_dec: DecodedAudioFrame = decode_audio_frame(opus_pkt.view_of())?
+    assert opus_dec.header.codec == AUDIO_CODEC_OPUS
+
+    let bad_hdr: AudioFrameHeader = AudioFrameHeader {
+        magic: AUDIO_WIRE_MAGIC
+        codec: 9u8
+        channels: 2u8
+        frame_ms: 20u8
+        sample_rate: 48000u32
+        seq: 0u32
+        server_pts_us: 0u64
+    }
+    let bad_r: Result<Vec<u8>, ProtoError> = try encode_audio_frame(bad_hdr, [])
+    assert bad_r is .Err(.InvalidCodec)
+}
+
+test "binary_input_opcodes_0x02_0x03_0x04_0x05" {
+    let mv: Vec<u8> = encode_binary_mouse_move(0.5f64, 1.0f64)
+    assert mv.len() == 5u64
+    let .Some(.MouseMove { x, y }) = parse_binary_input(mv.view_of()) else { fail ProtoError.BadMagic }
+    assert std.f64.abs(x - 0.5f64) < 0.001f64
+    assert y == 1.0f64
+
+    let bt: Vec<u8> = encode_binary_mouse_button(2u8, true, 0.25f64, 0.75f64)
+    assert bt.len() == 7u64
+    let .Some(.MouseButton { button, down, x: bx, y: by }) = parse_binary_input(bt.view_of()) else { fail ProtoError.BadMagic }
+    assert button == 2u8 && down && std.f64.abs(bx - 0.25f64) < 0.001f64 && std.f64.abs(by - 0.75f64) < 0.001f64
+
+    let sc6: Vec<u8> = encode_binary_scroll(false, true, 0.0f64, 0.0f64, -3i16, 5i16)
+    assert sc6.len() == 6u64
+    let .Some(.ScrollLines { dx: ldx, dy: ldy }) = parse_binary_input(sc6.view_of()) else { fail ProtoError.BadMagic }
+    assert ldx == -3i16 && ldy == 5i16
+
+    let sc10: Vec<u8> = encode_binary_scroll(true, false, 0.5f64, 0.5f64, -120i16, 240i16)
+    assert sc10.len() == 10u64
+    let .Some(.ScrollPixels { has_pos, x: sx, y: sy, dx: pdx, dy: pdy }) = parse_binary_input(sc10.view_of()) else { fail ProtoError.BadMagic }
+    assert has_pos && pdx == -120i16 && pdy == 240i16
+    assert std.f64.abs(sx - 0.5f64) < 0.001f64 && std.f64.abs(sy - 0.5f64) < 0.001f64
+
+    let ky: Vec<u8> = encode_binary_key(0xFF0Du32, true)
+    assert ky.len() == 6u64
+    let .Some(.Key { keysym, down: kdown }) = parse_binary_input(ky.view_of()) else { fail ProtoError.BadMagic }
+    assert keysym == 0xFF0Du32 && kdown
+
+    assert parse_binary_input([0x02u8, 0x00u8]).is_none()
+    assert parse_binary_input([0x99u8]).is_none()
+}
+
+test "barcode_latency_probe_roundtrip_and_checksum" {
+    let raw: [u8; 10] = encode_barcode_payload(0x123456u64, 1700000001236u64)
+    assert raw[0u64] == BARCODE_MAGIC
+    let .Some(bp) = decode_barcode_payload(raw) else { fail ProtoError.BadMagic }
+    assert bp.frame_idx == 0x123456u32
+    assert bp.wall_ms == 1700000001u32
+    assert bp.sub_ms_4us == 59u8
+
+    let corrupt: [u8; 10] = raw
+    corrupt[5u64] = corrupt[5u64] ^ 0x01u8
+    assert decode_barcode_payload(corrupt).is_none()
+}
+
+test "adaptive_crf_bitrate_resize_and_levels" {
+    let dims: Dimensions = clamp_resize_dimensions(1921i32, 100i32)
+    assert dims.width == 1920i32 && dims.height == 240i32
+    let r_low: AdaptiveCrfResult = compute_adaptive_crf(18.0f32, 20.0f32, 2.0f32)
+    assert r_low.crf == 20.0f32 && r_low.use_roi
+    let r_hi: AdaptiveCrfResult = compute_adaptive_crf(18.0f32, 60.0f32, 1.0f32)
+    assert r_hi.crf == 24.0f32 && !r_hi.use_roi
+    let bt0: BitrateTarget = compute_target_bitrate_kbps(8000i32, 0.0f32)
+    assert bt0.bitrate_kbps == 8000i32
+    let bt8: BitrateTarget = compute_target_bitrate_kbps(8000i32, 8.0f32)
+    assert bt8.bitrate_kbps < 4000i32 && bt8.quality < 0.5f32
+    let ci: CodecInfo = codec_info_for_stream(.H264, .Mode444, 1920i32, 1080i32, 60i32)
+    assert ci.codec == "avc1.F4002A"
+    let ci_hevc: CodecInfo = codec_info_for_stream(.Hevc, .Mode444, 3024i32, 1964i32, 60i32)
+    assert ci_hevc.codec == "hvc1.4.10.L153.90"
+}
+
+test "control_messages_all_24_roundtrip" {
+    let hello_j: str = encode_control_message(.Hello {
+        msg: HelloMessage {
+            codec: CODEC_H264_HIGH_444
+            profile: PROFILE_H264_HIGH_444
+            chroma: CHROMA_444
+            w: 1920i32
+            h: 1080i32
+            fps: 60i32
+            audio: true
+            allow_input: true
+        }
+    })
+    let .Hello { msg: h } = parse_control_message(hello_j)? else { fail ProtoError.InvalidJson }
+    assert h.w == 1920i32 && h.audio && h.allow_input && h.chroma == "444"
+
+    let pong_j: str = build_pong_json(123.5f64)
+    let .Pong { msg: pg } = parse_control_message(pong_j)? else { fail ProtoError.InvalidJson }
+    assert pg.ts == 123.5f64 && pg.scroll_ack
+
+    let sack_j: str = build_scroll_ack_json(9u64, 0.0f64, -48.0f64, 1920i32, 1080i32)
+    let .ScrollAck { msg: sa } = parse_control_message(sack_j)? else { fail ProtoError.InvalidJson }
+    assert sa.scroll_seq == 9u64 && sa.actual_dy == -48.0f64 && sa.moved && sa.rect.is_some()
+
+    let cur_j: str = encode_control_message(.Cur {
+        msg: CursorControlMessage { op: "sync", w: 16i32, h: 16i32, hx: 1i32, hy: 2i32, png: "AA==" }
+    })
+    let .Cur { msg: cu } = parse_control_message(cur_j)? else { fail ProtoError.InvalidJson }
+    assert cu.op == "sync" && cu.w == 16i32 && cu.png == "AA=="
+
+    let clip_j: str = encode_control_message(.Clip { msg: ClipMessage { text: "hi \"rhage\"" } })
+    let .Clip { msg: cl } = parse_control_message(clip_j)? else { fail ProtoError.InvalidJson }
+    assert cl.text == "hi \"rhage\""
+
+    let pack_j: str = encode_control_message(.PunchAck {
+        msg: PunchAckMessage { ok: true, addr: "1.2.3.4:5678", probes_sent: 3i32, error: "" }
+    })
+    let .PunchAck { msg: pa } = parse_control_message(pack_j)? else { fail ProtoError.InvalidJson }
+    assert pa.ok && pa.probes_sent == 3i32 && pa.addr == "1.2.3.4:5678"
+
+    let .Ack { epoch, fid } = parse_control_message(encode_control_message(.Ack { epoch: 2u32, fid: 77u32 }))? else { fail ProtoError.InvalidJson }
+    assert epoch == 2u32 && fid == 77u32
+
+    let .Nack { acked_fid, .. } = parse_control_message(encode_control_message(.Nack { epoch: 2u32, fid: 75u32, acked_fid: 74u32 }))? else { fail ProtoError.InvalidJson }
+    assert acked_fid == 74u32
+
+    let .Kf { force, acked_fid: kf_ack, .. } = parse_control_message(encode_control_message(.Kf { epoch: 1u32, fid: 10u32, acked_fid: 10u32, force: true }))? else { fail ProtoError.InvalidJson }
+    assert force && kf_ack == 10u32
+
+    let .Caps { msg: cp } = parse_control_message(encode_control_message(.Caps {
+        msg: CapsMessage { h264_444: .None, hevc_444: .None, h264: .Some(true), hevc: .None, codecs: ["avc1.F40028"] }
+    }))? else { fail ProtoError.InvalidJson }
+    let (s444, has_cap) = caps_negotiates_444(cp)
+    assert s444 && has_cap
+
+    let .Pause = parse_control_message(encode_control_message(.Pause))? else { fail ProtoError.InvalidJson }
+    let .Resume = parse_control_message(encode_control_message(.Resume))? else { fail ProtoError.InvalidJson }
+    let .Resize { w: rw, h: rh, dpr } = parse_control_message(encode_control_message(.Resize { w: 2560i32, h: 1440i32, dpr: 2.0f64 }))? else { fail ProtoError.InvalidJson }
+    assert rw == 2560i32 && rh == 1440i32 && dpr == 2.0f64
+    let .Ping { ts } = parse_control_message(encode_control_message(.Ping { ts: 42.0f64 }))? else { fail ProtoError.InvalidJson }
+    assert ts == 42.0f64
+    let .MouseMove { x: mx, y: my } = parse_control_message(encode_control_message(.MouseMove { x: 0.4f64, y: 0.6f64 }))? else { fail ProtoError.InvalidJson }
+    assert std.f64.abs(mx - 0.4f64) < 0.0001f64 && std.f64.abs(my - 0.6f64) < 0.0001f64
+    let .MouseButton { button, down, .. } = parse_control_message(encode_control_message(.MouseButton { button: 1u8, down: true, x: 0.1f64, y: 0.2f64 }))? else { fail ProtoError.InvalidJson }
+    assert button == 1u8 && down
+    let .ScrollLines { dy: wdy, .. } = parse_control_message(encode_control_message(.ScrollLines { dx: 0.0f64, dy: -2.0f64 }))? else { fail ProtoError.InvalidJson }
+    assert wdy == -2.0f64
+    let .ScrollPixels { scroll_seq, dy: wpdy, .. } = parse_control_message(encode_control_message(.ScrollPixels { x: 0.5f64, y: 0.5f64, dx: 0.0f64, dy: 120.0f64, scroll_seq: 55u64 }))? else { fail ProtoError.InvalidJson }
+    assert scroll_seq == 55u64 && wpdy == 120.0f64
+    let .Key { keysym, down: kd } = parse_control_message(encode_control_message(.Key { keysym: 65u32, down: true }))? else { fail ProtoError.InvalidJson }
+    assert keysym == 65u32 && kd
+    let .Paste { text: pt } = parse_control_message(encode_control_message(.Paste { text: "hello" }))? else { fail ProtoError.InvalidJson }
+    assert pt == "hello"
+    let .Release = parse_control_message(encode_control_message(.Release))? else { fail ProtoError.InvalidJson }
+    let .Punch { addr } = parse_control_message(encode_control_message(.Punch { addr: "10.0.0.1:9000" }))? else { fail ProtoError.InvalidJson }
+    assert addr == "10.0.0.1:9000"
+
+    let .FecFeedback { msg: ff } = parse_control_message(encode_control_message(.FecFeedback {
+        msg: FecFeedbackMessage {
+            fid: 12u32
+            loss_rate: 0.0f64
+            loss_pct: 0.0f64
+            rtt_ms: 28.5f64
+            jitter_ms: 3.0f64
+            recv_bps: 10000000i64
+            bitrate_bps: 0i64
+            shards_sent: 20i32
+            shards_received: 16i32
+            shards_lost: 4i32
+            max_burst: 2i32
+        }
+    }))? else { fail ProtoError.InvalidJson }
+    assert ff.shards_sent == 20i32 && ff.shards_lost == 4i32 && ff.max_burst == 2i32
+    assert std.f64.abs(fec_feedback_effective_loss(ff) - 0.2f64) < 0.0001f64
+
+    let .Input { raw_event } = parse_control_message(encode_control_message(.Input { raw_event: "{\"t\":\"m\",\"x\":0.5,\"y\":0.5}" }))? else { fail ProtoError.InvalidJson }
+    assert raw_event.contains("\"t\":\"m\"")
+}
+
+test "control_messages_aliases_and_rejections" {
+    let .Resize { w, h, .. } = parse_control_message("{\"t\":\"resize\",\"width\":1280,\"height\":720}")? else { fail ProtoError.InvalidJson }
+    assert w == 1280i32 && h == 720i32
+    let .Clip { msg: c } = parse_control_message("{\"t\":\"clipboard\",\"clip\":\"abc\"}")? else { fail ProtoError.InvalidJson }
+    assert c.text == "abc"
+    let .FecFeedback { msg: f } = parse_control_message("{\"t\":\"fec_nack\",\"loss_pct\":12.5}")? else { fail ProtoError.InvalidJson }
+    assert std.f64.abs(fec_feedback_effective_loss(f) - 0.125f64) < 0.0001f64
+    let bad_u: Result<ControlMessage, ProtoError> = try parse_control_message("{\"t\":\"unknown_op\"}")
+    assert bad_u is .Err(.UnknownMessageType)
+    let bad_j: Result<ControlMessage, ProtoError> = try parse_control_message("not-json")
+    assert bad_j is .Err(.InvalidJson)
+}
+
+test "proto_bounds_nan_audio_stripe_and_binary_input_guards" {
+    // 0x53 multi-block block_idx >= block_count rejected.
+    let bad_stripe: StripeShardHeader = StripeShardHeader {
+        magic: STRIPE_MAGIC
+        flags: STRIPE_FLAG_MULTI_BLOCK
+        k: 2u8
+        m: 1u8
+        shard_idx: 0u8
+        reserved: make_stripe_reserved(4u8, 2u8)
+        shard_len: 4u16
+        epoch: 1u32
+        frame_id: 1u32
+        orig_len: 8u32
+    }
+    let spkt: Vec<u8> = encode_stripe_packet(bad_stripe, [1u8, 2u8, 3u8, 4u8])
+    let sres: Result<StripeShardHeader, ProtoError> = try decode_stripe_header(spkt.view_of())
+    assert sres is .Err(.InvalidStripeParams)
+
+    // 0x02 17-byte MouseMove rejects NaN/Inf and clamps out-of-range finite coords.
+    let nan_bits: u64 = 0x7ff8_0000_0000_0000u64
+    let inf_bits: u64 = 0x7ff0_0000_0000_0000u64
+    let mv_nan: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64)
+    mv_nan.push_byte(INPUT_MAGIC_MOUSE_MOVE)
+    mv_nan.push_u64_le(nan_bits)
+    mv_nan.push_u64_le(0u64)
+    assert parse_binary_input(mv_nan.view_of()).is_none()
+
+    let mv_inf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64)
+    mv_inf.push_byte(INPUT_MAGIC_MOUSE_MOVE)
+    mv_inf.push_u64_le(0u64)
+    mv_inf.push_u64_le(inf_bits)
+    assert parse_binary_input(mv_inf.view_of()).is_none()
+
+    let mv_oob: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64)
+    mv_oob.push_byte(INPUT_MAGIC_MOUSE_MOVE)
+    mv_oob.push_u64_le(std.f64.to_bits(-0.5f64))
+    mv_oob.push_u64_le(std.f64.to_bits(2.5f64))
+    let .Some(.MouseMove { x: cx, y: cy }) = parse_binary_input(mv_oob.view_of()) else { fail ProtoError.BadMagic }
+    assert cx == 0.0f64 && cy == 1.0f64
+
+    // 0x04 scroll with HAS_POS set and len < 10 must return None.
+    let trunc_scroll: Vec<u8> = [INPUT_MAGIC_SCROLL, INPUT_SCROLL_FLAG_HAS_POS, 0u8, 0u8, 1u8, 0u8]
+    assert parse_binary_input(trunc_scroll.view_of()).is_none()
+
+    // 0x04 audio header rejects channels > 8 and sample_rate outside [8000, 384000].
+    let bad_ch: Vec<u8> = Vec.filled<u8>(AUDIO_WIRE_HEADER_LEN, 0u8)
+    bad_ch[0u64] = AUDIO_WIRE_MAGIC
+    bad_ch[1u64] = AUDIO_CODEC_OPUS
+    bad_ch[2u64] = 9u8
+    bad_ch[3u64] = 20u8
+    bad_ch[4u64] = 0x80u8
+    bad_ch[5u64] = 0xBBu8
+    let ch_res: Result<AudioFrameHeader, ProtoError> = try decode_audio_header(bad_ch.view_of())
+    assert ch_res is .Err(.InvalidAudioParams)
+
+    let bad_sr: Vec<u8> = Vec.filled<u8>(AUDIO_WIRE_HEADER_LEN, 0u8)
+    bad_sr[0u64] = AUDIO_WIRE_MAGIC
+    bad_sr[1u64] = AUDIO_CODEC_OPUS
+    bad_sr[2u64] = 2u8
+    bad_sr[3u64] = 20u8
+    bad_sr[4u64] = 0xA0u8
+    bad_sr[5u64] = 0x0Fu8
+    let sr_res: Result<AudioFrameHeader, ProtoError> = try decode_audio_header(bad_sr.view_of())
+    assert sr_res is .Err(.InvalidAudioParams)
+
+    // NaN guards in compute_adaptive_crf and compute_target_bitrate_kbps.
+    let nan32: f32 = std.f32.from_bits(0x7fc0_0000u32)
+    let crf_nan: AdaptiveCrfResult = compute_adaptive_crf(nan32, nan32, nan32)
+    assert !std.f32.is_nan(crf_nan.crf) && crf_nan.crf >= 1.0f32 && crf_nan.crf <= 51.0f32
+    let br_nan: BitrateTarget = compute_target_bitrate_kbps(8000i32, nan32)
+    assert br_nan.bitrate_kbps == 8000i32 && !std.f32.is_nan(br_nan.quality)
+
+    // Out-of-range integer/float fields in control.blood clamp cleanly without trapping.
+    let .Resize { w: rw, h: rh, .. } = parse_control_message("{\"t\":\"resize\",\"w\":9999999999999,\"h\":9999999999999}")? else { fail ProtoError.InvalidJson }
+    assert rw == 2_147_483_647i32 && rh == 2_147_483_647i32
+    let .Cur { msg: cur_neg } = parse_control_message("{\"t\":\"cur\",\"hx\":-9999999999999,\"hy\":9999999999999}")? else { fail ProtoError.InvalidJson }
+    assert cur_neg.hx == -2_147_483_648i32 && cur_neg.hy == 2_147_483_647i32
+    let .MouseButton { button: mb, .. } = parse_control_message("{\"t\":\"b\",\"b\":99999,\"d\":true}")? else { fail ProtoError.InvalidJson }
+    assert mb == 255u8
+    let .Key { keysym: ks, .. } = parse_control_message("{\"t\":\"k\",\"ks\":999999999999,\"d\":true}")? else { fail ProtoError.InvalidJson }
+    assert ks == 4_294_967_295u32
+}

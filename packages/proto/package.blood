@@ -1,0 +1,7 @@
+/// Pure sans-I/O wire protocol codecs and JSON control messages for rhage.
+Package {
+    name: "rhage_proto"
+    src: "src"
+    caps: []
+    deps: []
+}

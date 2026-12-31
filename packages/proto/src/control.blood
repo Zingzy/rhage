@@ -1,0 +1,664 @@
+namespace rhage_proto
+
+/// Server hello envelope sent upon /ws or WebTransport connect.
+pub struct HelloMessage {
+    pub codec: str
+    pub profile: str
+    pub chroma: str
+    pub w: i32
+    pub h: i32
+    pub fps: i32
+    pub audio: bool
+    pub allow_input: bool
+}
+
+/// Server pong response to client ping.
+@derive(Copy)
+pub struct PongMessage {
+    pub ts: f64
+    pub scroll_ack: bool
+}
+
+/// Server scrollAck envelope for 120 Hz Scroll Timewarp reconciliation.
+@derive(Copy)
+pub struct ScrollAckMessage {
+    pub scroll_seq: u64
+    pub actual_dx: f64
+    pub actual_dy: f64
+    pub rect: Option<[i32; 4]>
+    pub moved: bool
+}
+
+/// Cursor metadata JSON envelope (`cur` / `cursor`).
+pub struct CursorControlMessage {
+    pub op: str
+    pub w: i32
+    pub h: i32
+    pub hx: i32
+    pub hy: i32
+    pub png: str
+}
+
+/// Clipboard JSON envelope (`clip` / `clipboard`).
+pub struct ClipMessage {
+    pub text: str
+}
+
+/// Peer NAT hole-punch acknowledgement (`punch_ack`).
+pub struct PunchAckMessage {
+    pub ok: bool
+    pub addr: str
+    pub probes_sent: i32
+    pub error: str
+}
+
+/// Client capability negotiation (`caps` / `client_hello`).
+pub struct CapsMessage {
+    pub h264_444: Option<bool>
+    pub hevc_444: Option<bool>
+    pub h264: Option<bool>
+    pub hevc: Option<bool>
+    pub codecs: Vec<str>
+}
+
+/// Client FEC/loss feedback (`fec_feedback` / `fec_ack` / `fec_nack`).
+pub struct FecFeedbackMessage {
+    pub fid: u32
+    pub loss_rate: f64
+    pub loss_pct: f64
+    pub rtt_ms: f64
+    pub jitter_ms: f64
+    pub recv_bps: i64
+    pub bitrate_bps: i64
+    pub shards_sent: i32
+    pub shards_received: i32
+    pub shards_lost: i32
+    pub max_burst: i32
+}
+
+/// Canonical union covering all 24 Pulse/rhage JSON control message types.
+pub enum ControlMessage {
+    Hello { msg: HelloMessage }
+    Pong { msg: PongMessage }
+    ScrollAck { msg: ScrollAckMessage }
+    Cur { msg: CursorControlMessage }
+    Clip { msg: ClipMessage }
+    PunchAck { msg: PunchAckMessage }
+    Ack { epoch: u32, fid: u32 }
+    Nack { epoch: u32, fid: u32, acked_fid: u32 }
+    Kf { epoch: u32, fid: u32, acked_fid: u32, force: bool }
+    Caps { msg: CapsMessage }
+    Pause
+    Resume
+    Resize { w: i32, h: i32, dpr: f64 }
+    Ping { ts: f64 }
+    MouseMove { x: f64, y: f64 }
+    MouseButton { button: u8, down: bool, x: f64, y: f64 }
+    ScrollLines { dx: f64, dy: f64 }
+    ScrollPixels { x: f64, y: f64, dx: f64, dy: f64, scroll_seq: u64 }
+    Key { keysym: u32, down: bool }
+    Paste { text: str }
+    Release
+    Punch { addr: str }
+    FecFeedback { msg: FecFeedbackMessage }
+    Input { raw_event: str }
+}
+
+priv fn sanitize_f64(v: f64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0f64 } else { v }
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, v: f64) {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, sanitize_f64(v))
+    out.push_str(s)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_json_str_field(mut out: std.bytes.Bytes, key: str, val: str, first: bool) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, val)
+}
+
+priv fn push_json_i64_field(mut out: std.bytes.Bytes, key: str, val: i64, first: bool) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_i64(val)
+}
+
+priv fn push_json_u64_field(mut out: std.bytes.Bytes, key: str, val: u64, first: bool) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(val)
+}
+
+priv fn push_json_f64_field(mut out: std.bytes.Bytes, key: str, val: f64, first: bool) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    push_json_f64(mut out, val)
+}
+
+priv fn push_json_bool_field(mut out: std.bytes.Bytes, key: str, val: bool, first: bool) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    push_json_bool(mut out, val)
+}
+
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    if v < -2_147_483_648i64 {
+        -2_147_483_648i32
+    } else if v > 2_147_483_647i64 {
+        2_147_483_647i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn clamp_u64_to_u32(v: u64) -> u32 {
+    if v > 4_294_967_295u64 { 4_294_967_295u32 } else { v.to_u32() }
+}
+
+priv fn clamp_u64_to_u8(v: u64) -> u8 {
+    if v > 255u64 { 255u8 } else { v.to_u8() }
+}
+
+priv fn json_f64_or(c: std.json.Cursor, key: str, fb: f64) -> f64 {
+    let opt: Option<f64> = (try c.opt_f64(key)).ok() ?? .None
+    opt ?? fb
+}
+
+priv fn json_u64_or(c: std.json.Cursor, key: str, fb: u64) -> u64 {
+    let opt_u: Option<u64> = (try c.opt_u64(key)).ok() ?? .None
+    if opt_u is .Some(v) { return v }
+    let opt_f: Option<f64> = (try c.opt_f64(key)).ok() ?? .None
+    if opt_f is .Some(fv) && fv > 0.0f64 && !std.f64.is_nan(fv) && !std.f64.is_infinite(fv) {
+        let clamped: f64 = if fv > 9_007_199_254_740_991.0f64 { 9_007_199_254_740_991.0f64 } else { fv }
+        return std.f64.round(clamped).to_u64()
+    }
+    fb
+}
+
+priv fn json_i64_or(c: std.json.Cursor, key: str, fb: i64) -> i64 {
+    let opt_i: Option<i64> = (try c.opt_i64(key)).ok() ?? .None
+    if opt_i is .Some(v) { return v }
+    let opt_f: Option<f64> = (try c.opt_f64(key)).ok() ?? .None
+    if opt_f is .Some(fv) && !std.f64.is_nan(fv) && !std.f64.is_infinite(fv) {
+        let clamped: f64 = if fv < -9_007_199_254_740_991.0f64 {
+            -9_007_199_254_740_991.0f64
+        } else if fv > 9_007_199_254_740_991.0f64 {
+            9_007_199_254_740_991.0f64
+        } else {
+            fv
+        }
+        return std.f64.round(clamped).to_i64()
+    }
+    fb
+}
+
+priv fn json_bool_or(c: std.json.Cursor, key: str, fb: bool) -> bool {
+    let opt: Option<bool> = (try c.opt_bool(key)).ok() ?? .None
+    opt ?? fb
+}
+
+priv fn json_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    (try c.opt_bool(key)).ok() ?? .None
+}
+
+priv fn json_str_or(c: std.json.Cursor, key: str, fb: str) -> str {
+    let opt: Option<str> = (try c.opt_str(key)).ok() ?? .None
+    opt ?? fb
+}
+
+priv fn json_codecs(c: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let opt_arr: Option<std.json.Cursor> = (try c.opt_field("codecs")).ok() ?? .None
+    let .Some(arr) = opt_arr else { return out }
+    let cur: std.json.Cursor = arr
+    loop {
+        let next_opt: Option<std.json.Cursor> = (try cur.next_elem()).ok() ?? .None
+        let .Some(elem) = next_opt else { break }
+        if (try elem.as_str()).ok() is .Some(s) {
+            out.push(s)
+        }
+        continue
+    }
+    out
+}
+
+priv fn json_rect4(c: std.json.Cursor) -> Option<[i32; 4]> {
+    let opt_arr: Option<std.json.Cursor> = (try c.opt_field("rect")).ok() ?? .None
+    let .Some(arr) = opt_arr else { return .None }
+    let cur: std.json.Cursor = arr
+    let vals: [i32; 4] = [0i32; 4]
+    let cnt: u64 = 0u64
+    while cnt < 4u64 {
+        let next_opt: Option<std.json.Cursor> = (try cur.next_elem()).ok() ?? .None
+        let .Some(elem) = next_opt else { return .None }
+        let .Some(n) = (try elem.as_i64()).ok() else { return .None }
+        vals[cnt] = clamp_i64_to_i32(n)
+        cnt += 1u64
+    }
+    .Some(vals)
+}
+
+/// Resolves whether a CapsMessage supports H.264 4:4:4; returns (supports, has_capability).
+pub fn caps_negotiates_444(msg: CapsMessage) -> (bool, bool) {
+    if msg.h264_444 is .Some(v) {
+        return (v, true)
+    }
+    if msg.codecs.len() > 0u64 {
+        for i in 0u64..msg.codecs.len() {
+            let lc: str = std.text.ascii_lower_str(msg.codecs[i])
+            if lc.starts_with("avc1.f4") || lc.starts_with("hvc1.4") {
+                return (true, true)
+            }
+        }
+        return (false, true)
+    }
+    (true, false)
+}
+
+/// Resolves effective channel loss rate from a FecFeedbackMessage.
+pub fn fec_feedback_effective_loss(msg: FecFeedbackMessage) -> f64 {
+    let lr: f64 = sanitize_f64(msg.loss_rate)
+    if lr > 0.0f64 { return if lr > 1.0f64 { 1.0f64 } else { lr } }
+    let lp: f64 = sanitize_f64(msg.loss_pct)
+    if lp > 0.0f64 {
+        let frac: f64 = lp / 100.0f64
+        return if frac > 1.0f64 { 1.0f64 } else { frac }
+    }
+    if msg.shards_sent > 0i32 && msg.shards_lost > 0i32 {
+        let frac: f64 = msg.shards_lost.to_f64() / msg.shards_sent.to_f64()
+        return if frac > 1.0f64 { 1.0f64 } else { frac }
+    }
+    0.0f64
+}
+
+/// Parses a JSON control message envelope matching Zingzy/pulse field names and aliases.
+pub fn parse_control_message(raw: str) -> ControlMessage fails { ProtoError } {
+    let raw_bytes: Vec<u8> = std.bytes.of_str(raw)
+    let c: std.json.Cursor = std.json.Cursor.new(raw_bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = (try c.kind()).ok()
+    let .Some(.Object) = kind_opt else { fail .InvalidJson }
+    let t: str = json_str_or(c, "t", "")
+    if t.is_empty() { fail .InvalidJson }
+
+    match t {
+        "hello" => .Hello {
+            msg: HelloMessage {
+                codec: json_str_or(c, "codec", "")
+                profile: json_str_or(c, "profile", "")
+                chroma: json_str_or(c, "chroma", "")
+                w: clamp_i64_to_i32(json_i64_or(c, "w", 0i64))
+                h: clamp_i64_to_i32(json_i64_or(c, "h", 0i64))
+                fps: clamp_i64_to_i32(json_i64_or(c, "fps", 0i64))
+                audio: json_bool_or(c, "audio", false)
+                allow_input: json_bool_or(c, "allow_input", false)
+            }
+        }
+        "pong" => .Pong {
+            msg: PongMessage {
+                ts: json_f64_or(c, "ts", 0.0f64)
+                scroll_ack: json_bool_or(c, "scrollAck", false)
+            }
+        }
+        "scrollAck" | "scroll_ack" => {
+            let seq: u64 = json_u64_or(c, "scrollSeq", 0u64)
+            if seq == 0u64 { seq = json_u64_or(c, "scroll_seq", 0u64) }
+            if seq == 0u64 { seq = json_u64_or(c, "seq", 0u64) }
+            let dx: f64 = json_f64_or(c, "actualDx", json_f64_or(c, "dx", 0.0f64))
+            let dy: f64 = json_f64_or(c, "actualDy", json_f64_or(c, "dy", 0.0f64))
+            let moved: bool = json_bool_or(c, "moved", std.f64.abs(dx) > 0.0f64 || std.f64.abs(dy) > 0.0f64)
+            .ScrollAck {
+                msg: ScrollAckMessage {
+                    scroll_seq: seq
+                    actual_dx: dx
+                    actual_dy: dy
+                    rect: json_rect4(c)
+                    moved: moved
+                }
+            }
+        }
+        "cur" | "cursor" => .Cur {
+            msg: CursorControlMessage {
+                op: json_str_or(c, "op", "")
+                w: clamp_i64_to_i32(json_i64_or(c, "w", 0i64))
+                h: clamp_i64_to_i32(json_i64_or(c, "h", 0i64))
+                hx: clamp_i64_to_i32(json_i64_or(c, "hx", 0i64))
+                hy: clamp_i64_to_i32(json_i64_or(c, "hy", 0i64))
+                png: json_str_or(c, "png", "")
+            }
+        }
+        "clip" | "clipboard" => {
+            let text: str = json_str_or(c, "text", "")
+            if text.is_empty() { text = json_str_or(c, "clip", "") }
+            .Clip { msg: ClipMessage { text: text } }
+        }
+        "punch_ack" => .PunchAck {
+            msg: PunchAckMessage {
+                ok: json_bool_or(c, "ok", false)
+                addr: json_str_or(c, "addr", "")
+                probes_sent: clamp_i64_to_i32(json_i64_or(c, "probesSent", 0i64))
+                error: json_str_or(c, "error", "")
+            }
+        }
+        "ack" => {
+            let ep: u64 = json_u64_or(c, "ep", 0u64)
+            if ep == 0u64 { ep = json_u64_or(c, "epoch", 0u64) }
+            .Ack {
+                epoch: clamp_u64_to_u32(ep)
+                fid: clamp_u64_to_u32(json_u64_or(c, "fid", 0u64))
+            }
+        }
+        "nack" => {
+            let ep: u64 = json_u64_or(c, "ep", 0u64)
+            if ep == 0u64 { ep = json_u64_or(c, "epoch", 0u64) }
+            let fid: u64 = json_u64_or(c, "fid", 0u64)
+            if fid == 0u64 { fid = json_u64_or(c, "frame_id", 0u64) }
+            let acked: u64 = json_u64_or(c, "acked_fid", fid)
+            .Nack { epoch: clamp_u64_to_u32(ep), fid: clamp_u64_to_u32(fid), acked_fid: clamp_u64_to_u32(acked) }
+        }
+        "kf" => {
+            let ep: u64 = json_u64_or(c, "ep", 0u64)
+            if ep == 0u64 { ep = json_u64_or(c, "epoch", 0u64) }
+            let fid: u64 = json_u64_or(c, "fid", 0u64)
+            if fid == 0u64 { fid = json_u64_or(c, "frame_id", 0u64) }
+            let acked: u64 = json_u64_or(c, "acked_fid", fid)
+            .Kf {
+                epoch: clamp_u64_to_u32(ep)
+                fid: clamp_u64_to_u32(fid)
+                acked_fid: clamp_u64_to_u32(acked)
+                force: json_bool_or(c, "force", false)
+            }
+        }
+        "caps" | "client_hello" => .Caps {
+            msg: CapsMessage {
+                h264_444: json_opt_bool(c, "h264_444")
+                hevc_444: json_opt_bool(c, "hevc_444")
+                h264: json_opt_bool(c, "h264")
+                hevc: json_opt_bool(c, "hevc")
+                codecs: json_codecs(c)
+            }
+        }
+        "pause" => .Pause
+        "resume" => .Resume
+        "resize" => {
+            let w: i64 = json_i64_or(c, "w", 0i64)
+            if w <= 0i64 { w = json_i64_or(c, "width", 0i64) }
+            let h: i64 = json_i64_or(c, "h", 0i64)
+            if h <= 0i64 { h = json_i64_or(c, "height", 0i64) }
+            .Resize { w: clamp_i64_to_i32(w), h: clamp_i64_to_i32(h), dpr: json_f64_or(c, "dpr", 0.0f64) }
+        }
+        "ping" => .Ping { ts: json_f64_or(c, "ts", 0.0f64) }
+        "m" => .MouseMove { x: json_f64_or(c, "x", 0.0f64), y: json_f64_or(c, "y", 0.0f64) }
+        "b" => .MouseButton {
+            button: clamp_u64_to_u8(json_u64_or(c, "b", 0u64))
+            down: json_bool_or(c, "d", false)
+            x: json_f64_or(c, "x", 0.0f64)
+            y: json_f64_or(c, "y", 0.0f64)
+        }
+        "w" => .ScrollLines { dx: json_f64_or(c, "dx", 0.0f64), dy: json_f64_or(c, "dy", 0.0f64) }
+        "wp" => {
+            let seq: u64 = json_u64_or(c, "scrollSeq", 0u64)
+            if seq == 0u64 { seq = json_u64_or(c, "scroll_seq", 0u64) }
+            if seq == 0u64 { seq = json_u64_or(c, "seq", 0u64) }
+            .ScrollPixels {
+                x: json_f64_or(c, "x", 0.0f64)
+                y: json_f64_or(c, "y", 0.0f64)
+                dx: json_f64_or(c, "dx", 0.0f64)
+                dy: json_f64_or(c, "dy", 0.0f64)
+                scroll_seq: seq
+            }
+        }
+        "k" => .Key {
+            keysym: clamp_u64_to_u32(json_u64_or(c, "ks", 0u64))
+            down: json_bool_or(c, "d", false)
+        }
+        "paste" => .Paste { text: json_str_or(c, "text", "") }
+        "release" => .Release
+        "punch" => .Punch { addr: json_str_or(c, "addr", "") }
+        "fec_feedback" | "fec_ack" | "fec_nack" => .FecFeedback {
+            msg: FecFeedbackMessage {
+                fid: clamp_u64_to_u32(json_u64_or(c, "fid", 0u64))
+                loss_rate: json_f64_or(c, "loss_rate", 0.0f64)
+                loss_pct: json_f64_or(c, "loss_pct", 0.0f64)
+                rtt_ms: json_f64_or(c, "rtt_ms", 0.0f64)
+                jitter_ms: json_f64_or(c, "jitter_ms", 0.0f64)
+                recv_bps: json_i64_or(c, "recv_bps", 0i64)
+                bitrate_bps: json_i64_or(c, "bitrate_bps", 0i64)
+                shards_sent: clamp_i64_to_i32(json_i64_or(c, "shards_sent", 0i64))
+                shards_received: clamp_i64_to_i32(json_i64_or(c, "shards_received", 0i64))
+                shards_lost: clamp_i64_to_i32(json_i64_or(c, "shards_lost", 0i64))
+                max_burst: clamp_i64_to_i32(json_i64_or(c, "max_burst", 0i64))
+            }
+        }
+        "input" => {
+            let opt_ev: Option<std.json.Cursor> = (try c.opt_field("ev")).ok() ?? .None
+            let chosen: Option<std.json.Cursor> = if opt_ev.is_some() {
+                opt_ev
+            } else {
+                (try c.opt_field("input")).ok() ?? .None
+            }
+            let raw_ev: str = match chosen {
+                .Some(ec) => match (try ec.raw()).ok() {
+                    .Some(bs) => (try std.bytes.to_str(bs)).ok() ?? ""
+                    .None => ""
+                }
+                .None => ""
+            }
+            .Input { raw_event: raw_ev }
+        }
+        _ => fail .UnknownMessageType
+    }
+}
+
+/// Serializes any ControlMessage variant into canonical JSON matching Zingzy/pulse.
+pub fn encode_control_message(msg: ControlMessage) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte('{')
+    match msg {
+        .Hello { msg: m } => {
+            push_json_str_field(mut out, "t", "hello", true)
+            push_json_str_field(mut out, "codec", m.codec, false)
+            push_json_str_field(mut out, "profile", m.profile, false)
+            push_json_str_field(mut out, "chroma", m.chroma, false)
+            push_json_i64_field(mut out, "w", m.w.to_i64(), false)
+            push_json_i64_field(mut out, "h", m.h.to_i64(), false)
+            push_json_i64_field(mut out, "fps", m.fps.to_i64(), false)
+            push_json_bool_field(mut out, "audio", m.audio, false)
+            push_json_bool_field(mut out, "allow_input", m.allow_input, false)
+        }
+        .Pong { msg: m } => {
+            push_json_str_field(mut out, "t", "pong", true)
+            push_json_f64_field(mut out, "ts", m.ts, false)
+            push_json_bool_field(mut out, "scrollAck", m.scroll_ack, false)
+        }
+        .ScrollAck { msg: m } => {
+            let dx: f64 = sanitize_f64(m.actual_dx)
+            let dy: f64 = sanitize_f64(m.actual_dy)
+            push_json_str_field(mut out, "t", "scrollAck", true)
+            push_json_u64_field(mut out, "scrollSeq", m.scroll_seq, false)
+            push_json_u64_field(mut out, "seq", m.scroll_seq, false)
+            push_json_f64_field(mut out, "actualDx", dx, false)
+            push_json_f64_field(mut out, "actualDy", dy, false)
+            push_json_f64_field(mut out, "dx", dx, false)
+            push_json_f64_field(mut out, "dy", dy, false)
+            if m.rect is .Some(r) {
+                out.push_str(",\"rect\":[")
+                out.push_i64(r[0u64].to_i64())
+                out.push_byte(',')
+                out.push_i64(r[1u64].to_i64())
+                out.push_byte(',')
+                out.push_i64(r[2u64].to_i64())
+                out.push_byte(',')
+                out.push_i64(r[3u64].to_i64())
+                out.push_byte(']')
+            }
+            push_json_bool_field(mut out, "moved", m.moved, false)
+        }
+        .Cur { msg: m } => {
+            push_json_str_field(mut out, "t", "cur", true)
+            if !m.op.is_empty() { push_json_str_field(mut out, "op", m.op, false) }
+            if m.w > 0i32 { push_json_i64_field(mut out, "w", m.w.to_i64(), false) }
+            if m.h > 0i32 { push_json_i64_field(mut out, "h", m.h.to_i64(), false) }
+            if m.w > 0i32 || m.hx > 0i32 { push_json_i64_field(mut out, "hx", m.hx.to_i64(), false) }
+            if m.h > 0i32 || m.hy > 0i32 { push_json_i64_field(mut out, "hy", m.hy.to_i64(), false) }
+            if !m.png.is_empty() { push_json_str_field(mut out, "png", m.png, false) }
+        }
+        .Clip { msg: m } => {
+            push_json_str_field(mut out, "t", "clip", true)
+            push_json_str_field(mut out, "text", m.text, false)
+        }
+        .PunchAck { msg: m } => {
+            push_json_str_field(mut out, "t", "punch_ack", true)
+            push_json_bool_field(mut out, "ok", m.ok, false)
+            push_json_str_field(mut out, "addr", m.addr, false)
+            push_json_i64_field(mut out, "probesSent", m.probes_sent.to_i64(), false)
+            if !m.error.is_empty() { push_json_str_field(mut out, "error", m.error, false) }
+        }
+        .Ack { epoch, fid } => {
+            push_json_str_field(mut out, "t", "ack", true)
+            push_json_u64_field(mut out, "ep", epoch.to_u64(), false)
+            push_json_u64_field(mut out, "fid", fid.to_u64(), false)
+        }
+        .Nack { epoch, fid, acked_fid } => {
+            push_json_str_field(mut out, "t", "nack", true)
+            push_json_u64_field(mut out, "ep", epoch.to_u64(), false)
+            push_json_u64_field(mut out, "fid", fid.to_u64(), false)
+            push_json_u64_field(mut out, "acked_fid", acked_fid.to_u64(), false)
+        }
+        .Kf { epoch, fid, acked_fid, force } => {
+            push_json_str_field(mut out, "t", "kf", true)
+            if epoch > 0u32 { push_json_u64_field(mut out, "ep", epoch.to_u64(), false) }
+            if fid > 0u32 { push_json_u64_field(mut out, "fid", fid.to_u64(), false) }
+            if acked_fid > 0u32 { push_json_u64_field(mut out, "acked_fid", acked_fid.to_u64(), false) }
+            if force { push_json_bool_field(mut out, "force", true, false) }
+        }
+        .Caps { msg: m } => {
+            push_json_str_field(mut out, "t", "caps", true)
+            if m.h264_444 is .Some(v) { push_json_bool_field(mut out, "h264_444", v, false) }
+            if m.hevc_444 is .Some(v) { push_json_bool_field(mut out, "hevc_444", v, false) }
+            if m.h264 is .Some(v) { push_json_bool_field(mut out, "h264", v, false) }
+            if m.hevc is .Some(v) { push_json_bool_field(mut out, "hevc", v, false) }
+            if m.codecs.len() > 0u64 {
+                out.push_str(",\"codecs\":[")
+                for i in 0u64..m.codecs.len() {
+                    if i > 0u64 { out.push_byte(',') }
+                    std.json.push_str(mut out, m.codecs[i])
+                }
+                out.push_byte(']')
+            }
+        }
+        .Pause => push_json_str_field(mut out, "t", "pause", true)
+        .Resume => push_json_str_field(mut out, "t", "resume", true)
+        .Resize { w, h, dpr } => {
+            push_json_str_field(mut out, "t", "resize", true)
+            push_json_i64_field(mut out, "w", w.to_i64(), false)
+            push_json_i64_field(mut out, "h", h.to_i64(), false)
+            if dpr > 0.0f64 { push_json_f64_field(mut out, "dpr", dpr, false) }
+        }
+        .Ping { ts } => {
+            push_json_str_field(mut out, "t", "ping", true)
+            push_json_f64_field(mut out, "ts", ts, false)
+        }
+        .MouseMove { x, y } => {
+            push_json_str_field(mut out, "t", "m", true)
+            push_json_f64_field(mut out, "x", x, false)
+            push_json_f64_field(mut out, "y", y, false)
+        }
+        .MouseButton { button, down, x, y } => {
+            push_json_str_field(mut out, "t", "b", true)
+            push_json_u64_field(mut out, "b", button.to_u64(), false)
+            push_json_bool_field(mut out, "d", down, false)
+            push_json_f64_field(mut out, "x", x, false)
+            push_json_f64_field(mut out, "y", y, false)
+        }
+        .ScrollLines { dx, dy } => {
+            push_json_str_field(mut out, "t", "w", true)
+            push_json_f64_field(mut out, "dx", dx, false)
+            push_json_f64_field(mut out, "dy", dy, false)
+        }
+        .ScrollPixels { x, y, dx, dy, scroll_seq } => {
+            push_json_str_field(mut out, "t", "wp", true)
+            push_json_f64_field(mut out, "x", x, false)
+            push_json_f64_field(mut out, "y", y, false)
+            push_json_f64_field(mut out, "dx", dx, false)
+            push_json_f64_field(mut out, "dy", dy, false)
+            if scroll_seq > 0u64 { push_json_u64_field(mut out, "scrollSeq", scroll_seq, false) }
+        }
+        .Key { keysym, down } => {
+            push_json_str_field(mut out, "t", "k", true)
+            push_json_u64_field(mut out, "ks", keysym.to_u64(), false)
+            push_json_bool_field(mut out, "d", down, false)
+        }
+        .Paste { text } => {
+            push_json_str_field(mut out, "t", "paste", true)
+            push_json_str_field(mut out, "text", text, false)
+        }
+        .Release => push_json_str_field(mut out, "t", "release", true)
+        .Punch { addr } => {
+            push_json_str_field(mut out, "t", "punch", true)
+            push_json_str_field(mut out, "addr", addr, false)
+        }
+        .FecFeedback { msg: m } => {
+            push_json_str_field(mut out, "t", "fec_feedback", true)
+            if m.fid > 0u32 { push_json_u64_field(mut out, "fid", m.fid.to_u64(), false) }
+            if m.loss_rate > 0.0f64 { push_json_f64_field(mut out, "loss_rate", m.loss_rate, false) }
+            if m.loss_pct > 0.0f64 { push_json_f64_field(mut out, "loss_pct", m.loss_pct, false) }
+            if m.rtt_ms > 0.0f64 { push_json_f64_field(mut out, "rtt_ms", m.rtt_ms, false) }
+            if m.jitter_ms > 0.0f64 { push_json_f64_field(mut out, "jitter_ms", m.jitter_ms, false) }
+            if m.recv_bps > 0i64 { push_json_i64_field(mut out, "recv_bps", m.recv_bps, false) }
+            if m.bitrate_bps > 0i64 { push_json_i64_field(mut out, "bitrate_bps", m.bitrate_bps, false) }
+            if m.shards_sent > 0i32 { push_json_i64_field(mut out, "shards_sent", m.shards_sent.to_i64(), false) }
+            if m.shards_received > 0i32 { push_json_i64_field(mut out, "shards_received", m.shards_received.to_i64(), false) }
+            if m.shards_lost > 0i32 { push_json_i64_field(mut out, "shards_lost", m.shards_lost.to_i64(), false) }
+            if m.max_burst > 0i32 { push_json_i64_field(mut out, "max_burst", m.max_burst.to_i64(), false) }
+        }
+        .Input { raw_event } => {
+            push_json_str_field(mut out, "t", "input", true)
+            out.push_str(",\"ev\":")
+            if raw_event.is_empty() {
+                out.push_str("{}")
+            } else {
+                out.push_str(raw_event)
+            }
+        }
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Convenience encoder for server pong response.
+pub fn build_pong_json(ts: f64) -> str {
+    encode_control_message(.Pong { msg: PongMessage { ts: ts, scroll_ack: true } })
+}
+
+/// Convenience encoder for server scrollAck envelope with optional viewport rect.
+pub fn build_scroll_ack_json(seq: u64, actual_dx: f64, actual_dy: f64, w: i32, h: i32) -> str {
+    let dx: f64 = sanitize_f64(actual_dx)
+    let dy: f64 = sanitize_f64(actual_dy)
+    let moved: bool = std.f64.abs(dx) > 0.0f64 || std.f64.abs(dy) > 0.0f64
+    let rect: Option<[i32; 4]> = if moved && w > 0i32 && h > 0i32 {
+        .Some([0i32, 0i32, w, h])
+    } else {
+        .None
+    }
+    encode_control_message(.ScrollAck {
+        msg: ScrollAckMessage {
+            scroll_seq: seq
+            actual_dx: dx
+            actual_dy: dy
+            rect: rect
+            moved: moved
+        }
+    })
+}

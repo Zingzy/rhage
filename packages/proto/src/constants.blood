@@ -1,0 +1,343 @@
+namespace rhage_proto
+
+/// Wire magic byte for 0x06 video frames (32-byte LE header + Annex-B payload).
+pub const WIRE_MAGIC_V8: u8 = 0x06u8
+pub const WIRE_HEADER_LEN_V8: u64 = 32u64
+
+pub const FLAG_V8_IS_KEY: u8 = 0x01u8
+pub const FLAG_V8_IS_PAINTOVER: u8 = 0x02u8
+pub const FLAG_V8_IS_444: u8 = 0x04u8
+
+/// Wire magic byte for 0x09 hardware cursor plane updates (13-byte LE header + RGBA8888).
+pub const WIRE_MAGIC_CURSOR: u8 = 0x09u8
+pub const CURSOR_WIRE_HEADER_LEN: u64 = 13u64
+pub const CURSOR_MAX_DIM: u16 = 256u16
+
+/// Wire magic byte for 0x53 Cauchy-coded UDP/QUIC FEC shards (20-byte LE header + payload).
+pub const STRIPE_MAGIC: u8 = 0x53u8
+pub const STRIPE_HEADER_LEN: u64 = 20u64
+
+pub const STRIPE_FLAG_IS_KEY: u8 = 0x01u8
+pub const STRIPE_FLAG_PARITY: u8 = 0x02u8
+pub const STRIPE_FLAG_UDP_FEC: u8 = 0x04u8
+pub const STRIPE_FLAG_MULTI_BLOCK: u8 = 0x08u8
+
+pub const STRIPE_MAX_SHARDS: u8 = 32u8
+pub const STRIPE_MAX_PARITY: u8 = 16u8
+
+/// Wire magic byte for S->C 0x04 audio frames (20-byte LE header + PCM16/Opus payload).
+pub const AUDIO_WIRE_MAGIC: u8 = 0x04u8
+pub const AUDIO_WIRE_HEADER_LEN: u64 = 20u64
+
+pub const AUDIO_CODEC_PCM16: u8 = 1u8
+pub const AUDIO_CODEC_OPUS: u8 = 2u8
+
+pub const AUDIO_DEFAULT_SAMPLE_RATE: u32 = 48000u32
+pub const AUDIO_DEFAULT_CHANNELS: u8 = 2u8
+pub const AUDIO_DEFAULT_FRAME_MS: u8 = 20u8
+
+/// Compact C->S binary input opcodes.
+pub const INPUT_MAGIC_MOUSE_MOVE: u8 = 0x02u8
+pub const INPUT_MAGIC_MOUSE_BUTTON: u8 = 0x03u8
+pub const INPUT_MAGIC_SCROLL: u8 = 0x04u8
+pub const INPUT_MAGIC_KEY: u8 = 0x05u8
+
+pub const INPUT_SCROLL_FLAG_HAS_POS: u8 = 0x01u8
+pub const INPUT_SCROLL_FLAG_LINES: u8 = 0x02u8
+
+/// Top-left glass-to-glass latency barcode geometry (pure luma, 8px-aligned cells).
+pub const BARCODE_MAGIC: u8 = 0xA5u8
+pub const BARCODE_ORIGIN_X: u32 = 8u32
+pub const BARCODE_ORIGIN_Y: u32 = 8u32
+pub const BARCODE_CELL_W: u32 = 8u32
+pub const BARCODE_CELL_H: u32 = 12u32
+pub const BARCODE_COLS: u32 = 40u32
+pub const BARCODE_ROWS: u32 = 2u32
+pub const BARCODE_PAYLOAD_LEN: u64 = 10u64
+
+pub const CODEC_H264_HIGH_444: str = "avc1.F40028"
+pub const PROFILE_H264_HIGH_444: str = "high444"
+pub const CODEC_H264_HIGH_420: str = "avc1.640028"
+pub const PROFILE_H264_HIGH_420: str = "high"
+pub const CODEC_H264_HIGH_HW: str = "avc1.640028"
+pub const PROFILE_H264_HIGH_HW: str = "high-hw"
+pub const CODEC_H264_HIGH_444_HW: str = "avc1.F40033"
+pub const PROFILE_H264_HIGH_444_HW: str = "high444-hw"
+pub const CODEC_HEVC_HW: str = "hvc1.1.6.L120.90"
+pub const PROFILE_HEVC_HW: str = "hevc-hw"
+pub const CODEC_HEVC_444_HW: str = "hvc1.4.10.L120.90"
+pub const PROFILE_HEVC_444_HW: str = "hevc444-hw"
+pub const CHROMA_444: str = "444"
+pub const CHROMA_420: str = "420"
+
+pub const DEFAULT_BASE_CRF: f32 = 18.0f32
+pub const DEFAULT_BITRATE_KBPS: i32 = 8000i32
+pub const DEFAULT_MAX_KBPS: i32 = 12000i32
+pub const MIN_BITRATE_KBPS: i32 = 800i32
+pub const MOTION_CRF_BOOST: f32 = 5.0f32
+pub const DIRTY_LOW_THRESHOLD_PCT: f32 = 35.0f32
+pub const DIRTY_HIGH_THRESHOLD_PCT: f32 = 50.0f32
+pub const PAINTOVER_CRF: f32 = 10.0f32
+pub const PAINTOVER_MIN_LAST_CRF: f32 = 12.0f32
+pub const FLOW_CRF_DELTA_MAX: f32 = 8.0f32
+
+pub const MIN_RESIZE_WIDTH: i32 = 320i32
+pub const MAX_RESIZE_WIDTH: i32 = 3840i32
+pub const MIN_RESIZE_HEIGHT: i32 = 240i32
+pub const MAX_RESIZE_HEIGHT: i32 = 2160i32
+
+/// Wire and control codec error kinds.
+@derive(Copy, Eq)
+pub enum ProtoError {
+    BufferTooSmall
+    Truncated
+    BadMagic
+    InvalidDimensions
+    HotspotOutOfBounds
+    SizeMismatch
+    InvalidCodec
+    InvalidAudioParams
+    InvalidStripeParams
+    InvalidJson
+    UnknownMessageType
+}
+
+@derive(Copy, Eq)
+pub enum FrameCodec {
+    H264
+    Hevc
+}
+
+@derive(Copy, Eq)
+pub enum ChromaMode {
+    Mode420
+    Mode444
+}
+
+@derive(Copy, Eq)
+pub struct Dimensions {
+    pub width: i32
+    pub height: i32
+}
+
+@derive(Copy)
+pub struct AdaptiveCrfResult {
+    pub crf: f32
+    pub use_roi: bool
+}
+
+@derive(Copy)
+pub struct BitrateTarget {
+    pub bitrate_kbps: i32
+    pub quality: f32
+}
+
+pub struct CodecInfo {
+    pub codec: str
+    pub profile: str
+}
+
+/// Clamps width to [320..3840] even and height to [240..2160] even.
+pub fn clamp_resize_dimensions(w: i32, h: i32) -> Dimensions {
+    let cw: i32 = if w < MIN_RESIZE_WIDTH {
+        MIN_RESIZE_WIDTH
+    } else if w > MAX_RESIZE_WIDTH {
+        MAX_RESIZE_WIDTH
+    } else {
+        w
+    }
+    let ch: i32 = if h < MIN_RESIZE_HEIGHT {
+        MIN_RESIZE_HEIGHT
+    } else if h > MAX_RESIZE_HEIGHT {
+        MAX_RESIZE_HEIGHT
+    } else {
+        h
+    }
+    Dimensions {
+        width: cw & -2i32
+        height: ch & -2i32
+    }
+}
+
+/// Encodes CRF as fixed-point Q4 (uint16(round(crf * 16))), clamping invalid/negative to 0.
+pub fn encode_crf_q4(crf: f32) -> u16 {
+    if std.f32.is_nan(crf) || std.f32.is_infinite(crf) || crf <= 0.0f32 {
+        return 0u16
+    }
+    let v: f64 = std.f64.round(crf.to_f64() * 16.0f64)
+    if v <= 0.0f64 {
+        return 0u16
+    }
+    if v >= 65535.0f64 {
+        return 65535u16
+    }
+    v.to_u16()
+}
+
+/// Decodes fixed-point Q4 back to floating-point CRF.
+pub fn decode_crf_q4(q4: u16) -> f32 {
+    q4.to_f32() / 16.0f32
+}
+
+/// Computes content-adaptive CRF and ROI flag from dirty percentage and flow delta.
+pub fn compute_adaptive_crf(base_crf: f32, dirty_pct: f32, flow_delta: f32) -> AdaptiveCrfResult {
+    let base: f32 = if std.f32.is_nan(base_crf) || std.f32.is_infinite(base_crf) || base_crf <= 0.0f32 {
+        DEFAULT_BASE_CRF
+    } else if base_crf > 51.0f32 {
+        51.0f32
+    } else {
+        base_crf
+    }
+    let delta: f32 = if std.f32.is_nan(flow_delta) || flow_delta < 0.0f32 {
+        0.0f32
+    } else if std.f32.is_infinite(flow_delta) || flow_delta > 51.0f32 {
+        51.0f32
+    } else {
+        flow_delta
+    }
+    let dirty: f32 = if std.f32.is_nan(dirty_pct) || dirty_pct < 0.0f32 {
+        0.0f32
+    } else if std.f32.is_infinite(dirty_pct) {
+        100.0f32
+    } else {
+        dirty_pct
+    }
+    let crf: f32 = base + delta
+    let use_roi: bool = true
+    if dirty >= DIRTY_HIGH_THRESHOLD_PCT {
+        crf = base + MOTION_CRF_BOOST + delta
+        use_roi = false
+    } else if dirty >= DIRTY_LOW_THRESHOLD_PCT {
+        let t: f32 = (dirty - DIRTY_LOW_THRESHOLD_PCT)
+            / (DIRTY_HIGH_THRESHOLD_PCT - DIRTY_LOW_THRESHOLD_PCT)
+        crf = base + MOTION_CRF_BOOST * t + delta
+        use_roi = false
+    }
+    let clamped: f32 = if std.f32.is_nan(crf) || crf < 1.0f32 {
+        1.0f32
+    } else if crf > 51.0f32 {
+        51.0f32
+    } else {
+        crf
+    }
+    AdaptiveCrfResult { crf: clamped, use_roi: use_roi }
+}
+
+/// Maps base bitrate and congestion CRF delta (0..+8) to target bitrate (kbps) and quality.
+pub fn compute_target_bitrate_kbps(base_kbps: i32, flow_delta: f32) -> BitrateTarget {
+    let base: i32 = if base_kbps <= 0i32 { DEFAULT_BITRATE_KBPS } else { base_kbps }
+    let delta: f32 = if std.f32.is_nan(flow_delta) || flow_delta < 0.0f32 {
+        0.0f32
+    } else if std.f32.is_infinite(flow_delta) || flow_delta > FLOW_CRF_DELTA_MAX {
+        FLOW_CRF_DELTA_MAX
+    } else {
+        flow_delta
+    }
+    let scale: f64 = std.f64.pow(0.87f64, delta.to_f64())
+    let raw_target: i32 = std.f64.round(base.to_f64() * scale).to_i32()
+    let target: i32 = if raw_target < MIN_BITRATE_KBPS {
+        MIN_BITRATE_KBPS
+    } else if raw_target > base {
+        base
+    } else {
+        raw_target
+    }
+    let raw_q: f32 = (0.78f64 - 0.04f64 * delta.to_f64()).to_f32()
+    let q: f32 = if std.f32.is_nan(raw_q) || raw_q < 0.35f32 { 0.35f32 } else { raw_q }
+    BitrateTarget { bitrate_kbps: target, quality: q }
+}
+
+/// Returns the minimum ITU-T H.264 Table A-1 level_idc (floor 4.0 = 0x28).
+pub fn h264_level_idc(width: i32, height: i32, fps: i32) -> u8 {
+    let w: i64 = (if width <= 0i32 { 1920i32 } else { width }).to_i64()
+    let h: i64 = (if height <= 0i32 { 1080i32 } else { height }).to_i64()
+    let f: i64 = (if fps <= 0i32 { 60i32 } else { fps }).to_i64()
+    let mb_w: i64 = (w + 15i64) / 16i64
+    let mb_h: i64 = (h + 15i64) / 16i64
+    let fs: i64 = mb_w * mb_h
+    let mbps: i64 = fs * f
+    if fs <= 8192i64 && mbps <= 245760i64 { return 0x28u8 }
+    if fs <= 8704i64 && mbps <= 522240i64 { return 0x2Au8 }
+    if fs <= 22080i64 && mbps <= 589824i64 { return 0x32u8 }
+    if fs <= 36864i64 && mbps <= 983040i64 { return 0x33u8 }
+    if fs <= 36864i64 && mbps <= 2073600i64 { return 0x34u8 }
+    if fs <= 139264i64 && mbps <= 4177920i64 { return 0x3Cu8 }
+    if fs <= 139264i64 && mbps <= 8355840i64 { return 0x3Du8 }
+    0x3Eu8
+}
+
+/// Returns the minimum ITU-T H.265 Table A.8 general_level_idc (floor L120 = 4.0).
+pub fn hevc_level_idc(width: i32, height: i32, fps: i32) -> i32 {
+    let w: i64 = (if width <= 0i32 { 1920i32 } else { width }).to_i64()
+    let h: i64 = (if height <= 0i32 { 1080i32 } else { height }).to_i64()
+    let f: i64 = (if fps <= 0i32 { 60i32 } else { fps }).to_i64()
+    let luma_ps: i64 = w * h
+    let luma_sr: i64 = luma_ps * f
+    if luma_ps <= 2228224i64 && luma_sr <= 66846720i64 { return 120i32 }
+    if luma_ps <= 2228224i64 && luma_sr <= 133693440i64 { return 123i32 }
+    if luma_ps <= 8912896i64 && luma_sr <= 267386880i64 { return 150i32 }
+    if luma_ps <= 8912896i64 && luma_sr <= 534773760i64 { return 153i32 }
+    if luma_ps <= 8912896i64 && luma_sr <= 1069547520i64 { return 156i32 }
+    if luma_ps <= 35651584i64 && luma_sr <= 1069547520i64 { return 180i32 }
+    if luma_ps <= 35651584i64 && luma_sr <= 2139095040i64 { return 183i32 }
+    186i32
+}
+
+priv fn hex_upper_byte(b: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    out.push_hex(b.to_u64(), 2u64, .Upper)
+    out.into_str_lossy()
+}
+
+/// Returns WebCodecs codec string and profile label for a stream geometry.
+pub fn codec_info_for_stream(
+    codec: FrameCodec,
+    chroma: ChromaMode,
+    width: i32,
+    height: i32,
+    fps: i32,
+) -> CodecInfo {
+    match codec {
+        .Hevc => {
+            let lvl: i32 = hevc_level_idc(width, height, fps)
+            match chroma {
+                .Mode444 => CodecInfo {
+                    codec: "hvc1.4.10.L$lvl.90"
+                    profile: PROFILE_HEVC_444_HW
+                }
+                .Mode420 => CodecInfo {
+                    codec: "hvc1.1.6.L$lvl.90"
+                    profile: PROFILE_HEVC_HW
+                }
+            }
+        }
+        .H264 => {
+            let lvl: u8 = h264_level_idc(width, height, fps)
+            let hx: str = hex_upper_byte(lvl)
+            match chroma {
+                .Mode444 => CodecInfo {
+                    codec: "avc1.F400$hx"
+                    profile: PROFILE_H264_HIGH_444_HW
+                }
+                .Mode420 => CodecInfo {
+                    codec: "avc1.6400$hx"
+                    profile: PROFILE_H264_HIGH_HW
+                }
+            }
+        }
+    }
+}
+
+/// Returns default WebCodecs codec string and profile label for a codec+chroma pair.
+pub fn codec_info_for(codec: FrameCodec, chroma: ChromaMode) -> CodecInfo {
+    match codec {
+        .Hevc => match chroma {
+            .Mode444 => CodecInfo { codec: CODEC_HEVC_444_HW, profile: PROFILE_HEVC_444_HW }
+            .Mode420 => CodecInfo { codec: CODEC_HEVC_HW, profile: PROFILE_HEVC_HW }
+        }
+        .H264 => match chroma {
+            .Mode444 => CodecInfo { codec: CODEC_H264_HIGH_444_HW, profile: PROFILE_H264_HIGH_444_HW }
+            .Mode420 => CodecInfo { codec: CODEC_H264_HIGH_HW, profile: PROFILE_H264_HIGH_HW }
+        }
+    }
+}

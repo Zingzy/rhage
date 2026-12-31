@@ -1,0 +1,658 @@
+namespace rhage_proto
+
+priv const CURSOR_FNV_OFFSET_32: u32 = 2166136261u32
+priv const CURSOR_FNV_PRIME_32: u32 = 16777619u32
+
+/// Exact 32-byte little-endian 0x06 video frame header.
+@derive(Copy, Eq)
+pub struct V8FrameHeader {
+    pub magic: u8
+    pub flags: u8
+    pub width: u16
+    pub height: u16
+    pub epoch: u32
+    pub frame_id: u32
+    pub server_pts_us: u64
+    pub grab_conv_us: u32
+    pub enc_us: u32
+    pub crf_q4: u16
+}
+
+pub struct DecodedV8Frame {
+    pub header: V8FrameHeader
+    pub payload: Vec<u8>
+}
+
+/// Hardware cursor plane update (0x09 wire packet).
+@derive(Copy, Eq)
+pub struct CursorHeader {
+    pub hot_x: u16
+    pub hot_y: u16
+    pub w: u16
+    pub h: u16
+    pub hash: u32
+}
+
+pub struct CursorFrame {
+    pub hot_x: u16
+    pub hot_y: u16
+    pub w: u16
+    pub h: u16
+    pub hash: u32
+    pub rgba: Vec<u8>
+}
+
+/// Aligned 20-byte little-endian 0x53 Cauchy FEC shard header.
+@derive(Copy, Eq)
+pub struct StripeShardHeader {
+    pub magic: u8
+    pub flags: u8
+    pub k: u8
+    pub m: u8
+    pub shard_idx: u8
+    pub reserved: u8
+    pub shard_len: u16
+    pub epoch: u32
+    pub frame_id: u32
+    pub orig_len: u32
+}
+
+pub struct DecodedStripeShard {
+    pub header: StripeShardHeader
+    pub payload: Vec<u8>
+}
+
+/// 20-byte little-endian 0x04 audio frame header.
+@derive(Copy, Eq)
+pub struct AudioFrameHeader {
+    pub magic: u8
+    pub codec: u8
+    pub channels: u8
+    pub frame_ms: u8
+    pub sample_rate: u32
+    pub seq: u32
+    pub server_pts_us: u64
+}
+
+pub struct DecodedAudioFrame {
+    pub header: AudioFrameHeader
+    pub payload: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Pcm16Energy {
+    pub peak: i32
+    pub rms: f64
+}
+
+/// Compact C->S binary input frame decoded into normalized host coordinates.
+@derive(Copy)
+pub enum BinaryInput {
+    MouseMove { x: f64, y: f64 }
+    MouseButton { button: u8, down: bool, x: f64, y: f64 }
+    ScrollLines { dx: i16, dy: i16 }
+    ScrollPixels { has_pos: bool, x: f64, y: f64, dx: i16, dy: i16 }
+    Key { keysym: u32, down: bool }
+}
+
+/// Decoded 10-byte glass-to-glass latency barcode payload.
+@derive(Copy, Eq)
+pub struct BarcodePayload {
+    pub frame_idx: u32
+    pub wall_ms: u32
+    pub sub_ms_4us: u8
+}
+
+priv fn get_u16_le(src: [u8], at: u64) -> u16 {
+    src[at].to_u16() | (src[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn get_u32_le(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1u64].to_u32() << 8u32)
+        | (src[at + 2u64].to_u32() << 16u32)
+        | (src[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn get_u64_le(src: [u8], at: u64) -> u64 {
+    get_u32_le(src, at).to_u64() | (get_u32_le(src, at + 4u64).to_u64() << 32u64)
+}
+
+priv fn get_u32_be(src: [u8], at: u64) -> u32 {
+    (src[at].to_u32() << 24u32)
+        | (src[at + 1u64].to_u32() << 16u32)
+        | (src[at + 2u64].to_u32() << 8u32)
+        | src[at + 3u64].to_u32()
+}
+
+priv fn put_u16_le(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v & 0xffu16).to_u8()
+    dst[at + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn put_u32_le(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xffu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn put_u64_le(mut dst: [u8], at: u64, v: u64) {
+    put_u32_le(mut dst, at, (v & 0xffff_ffffu64).to_u32())
+    put_u32_le(mut dst, at + 4u64, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn u16_to_i16_bits(v: u16) -> i16 {
+    if v >= 32768u16 {
+        (v.to_i32() - 65536i32).to_i16()
+    } else {
+        v.to_i16()
+    }
+}
+
+priv fn i16_to_u16_bits(v: i16) -> u16 {
+    if v < 0i16 {
+        (v.to_i32() + 65536i32).to_u16()
+    } else {
+        v.to_u16()
+    }
+}
+
+priv fn norm_to_u16(v: f64) -> u16 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) || v <= 0.0f64 {
+        return 0u16
+    }
+    if v >= 1.0f64 {
+        return 65535u16
+    }
+    std.f64.round(v * 65535.0f64).to_u16()
+}
+
+priv fn u16_to_norm(v: u16) -> f64 {
+    v.to_f64() / 65535.0f64
+}
+
+/// Writes a 32-byte 0x06 video header into dst.
+pub fn encode_v8_header(mut dst: [u8], hdr: V8FrameHeader) fails { ProtoError } {
+    if dst.len() < WIRE_HEADER_LEN_V8 { fail .BufferTooSmall }
+    dst[0u64] = WIRE_MAGIC_V8
+    dst[1u64] = hdr.flags
+    put_u16_le(mut dst, 2u64, hdr.width)
+    put_u16_le(mut dst, 4u64, hdr.height)
+    put_u32_le(mut dst, 6u64, hdr.epoch)
+    put_u32_le(mut dst, 10u64, hdr.frame_id)
+    put_u64_le(mut dst, 14u64, hdr.server_pts_us)
+    put_u32_le(mut dst, 22u64, hdr.grab_conv_us)
+    put_u32_le(mut dst, 26u64, hdr.enc_us)
+    put_u16_le(mut dst, 30u64, hdr.crf_q4)
+}
+
+/// Builds a complete 0x06 video packet (32-byte header + Annex-B payload).
+pub fn encode_v8_frame(hdr: V8FrameHeader, annex_b: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WIRE_HEADER_LEN_V8 + annex_b.len())
+    out.push_byte(WIRE_MAGIC_V8)
+    out.push_byte(hdr.flags)
+    out.push_u16_le(hdr.width)
+    out.push_u16_le(hdr.height)
+    out.push_u32_le(hdr.epoch)
+    out.push_u32_le(hdr.frame_id)
+    out.push_u64_le(hdr.server_pts_us)
+    out.push_u32_le(hdr.grab_conv_us)
+    out.push_u32_le(hdr.enc_us)
+    out.push_u16_le(hdr.crf_q4)
+    if annex_b.len() > 0u64 {
+        out.push_bytes(annex_b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes only the 32-byte 0x06 header without copying payload bytes.
+pub fn decode_v8_header(pkt: [u8]) -> V8FrameHeader fails { ProtoError } {
+    if pkt.len() < WIRE_HEADER_LEN_V8 { fail .Truncated }
+    if pkt[0u64] != WIRE_MAGIC_V8 { fail .BadMagic }
+    V8FrameHeader {
+        magic: pkt[0u64]
+        flags: pkt[1u64]
+        width: get_u16_le(pkt, 2u64)
+        height: get_u16_le(pkt, 4u64)
+        epoch: get_u32_le(pkt, 6u64)
+        frame_id: get_u32_le(pkt, 10u64)
+        server_pts_us: get_u64_le(pkt, 14u64)
+        grab_conv_us: get_u32_le(pkt, 22u64)
+        enc_us: get_u32_le(pkt, 26u64)
+        crf_q4: get_u16_le(pkt, 30u64)
+    }
+}
+
+/// Decodes a 0x06 video packet into header and owned payload copy.
+pub fn decode_v8_frame(pkt: [u8]) -> DecodedV8Frame fails { ProtoError } {
+    let hdr: V8FrameHeader = decode_v8_header(pkt)?
+    let payload: Vec<u8> = pkt[WIRE_HEADER_LEN_V8..pkt.len()].to_vec()
+    DecodedV8Frame { header: hdr, payload: payload }
+}
+
+/// Computes FNV-1a 32-bit hash over straight RGBA8888 cursor pixels.
+@overflow(wrap)
+pub fn hash_cursor_rgba(rgba: [u8]) -> u32 {
+    let h: u32 = CURSOR_FNV_OFFSET_32
+    for i in 0u64..rgba.len() {
+        h = h ^ rgba[i].to_u32()
+        h = h * CURSOR_FNV_PRIME_32
+    }
+    h
+}
+
+priv fn validate_cursor_geometry(hot_x: u16, hot_y: u16, w: u16, h: u16, rgba_len: u64) fails { ProtoError } {
+    if w == 0u16 || h == 0u16 || w > CURSOR_MAX_DIM || h > CURSOR_MAX_DIM {
+        fail .InvalidDimensions
+    }
+    if hot_x >= w || hot_y >= h {
+        fail .HotspotOutOfBounds
+    }
+    let expected: u64 = w.to_u64() * h.to_u64() * 4u64
+    if rgba_len != 0u64 && rgba_len != expected {
+        fail .SizeMismatch
+    }
+}
+
+/// Encodes a 0x09 hardware cursor packet (13-byte LE header + RGBA).
+pub fn encode_cursor_frame(hot_x: u16, hot_y: u16, w: u16, h: u16, hash: u32, rgba: [u8]) -> Vec<u8> fails { ProtoError } {
+    validate_cursor_geometry(hot_x, hot_y, w, h, rgba.len())?
+    let final_hash: u32 = if hash == 0u32 && rgba.len() > 0u64 {
+        hash_cursor_rgba(rgba)
+    } else {
+        hash
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CURSOR_WIRE_HEADER_LEN + rgba.len())
+    out.push_byte(WIRE_MAGIC_CURSOR)
+    out.push_u16_le(hot_x)
+    out.push_u16_le(hot_y)
+    out.push_u16_le(w)
+    out.push_u16_le(h)
+    out.push_u32_le(final_hash)
+    if rgba.len() > 0u64 {
+        out.push_bytes(rgba)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and validates a 0x09 cursor packet header.
+pub fn decode_cursor_header(pkt: [u8]) -> CursorHeader fails { ProtoError } {
+    if pkt.len() < CURSOR_WIRE_HEADER_LEN { fail .Truncated }
+    if pkt[0u64] != WIRE_MAGIC_CURSOR { fail .BadMagic }
+    let hot_x: u16 = get_u16_le(pkt, 1u64)
+    let hot_y: u16 = get_u16_le(pkt, 3u64)
+    let w: u16 = get_u16_le(pkt, 5u64)
+    let h: u16 = get_u16_le(pkt, 7u64)
+    let hash: u32 = get_u32_le(pkt, 9u64)
+    validate_cursor_geometry(hot_x, hot_y, w, h, pkt.len() - CURSOR_WIRE_HEADER_LEN)?
+    CursorHeader { hot_x: hot_x, hot_y: hot_y, w: w, h: h, hash: hash }
+}
+
+/// Decodes and validates a 0x09 cursor packet including RGBA pixels.
+pub fn decode_cursor_frame(pkt: [u8]) -> CursorFrame fails { ProtoError } {
+    let hdr: CursorHeader = decode_cursor_header(pkt)?
+    let rgba: Vec<u8> = pkt[CURSOR_WIRE_HEADER_LEN..pkt.len()].to_vec()
+    CursorFrame {
+        hot_x: hdr.hot_x
+        hot_y: hdr.hot_y
+        w: hdr.w
+        h: hdr.h
+        hash: hdr.hash
+        rgba: rgba
+    }
+}
+
+/// Packs multi-block index (0..15) and block count (1..16) into the 0x53 reserved byte.
+pub fn make_stripe_reserved(block_idx: u8, block_count: u8) -> u8 {
+    if block_count <= 1u8 {
+        return 0u8
+    }
+    (((block_count - 1u8) & 0x0fu8) << 4u8) | (block_idx & 0x0fu8)
+}
+
+/// Returns block index encoded in a 0x53 stripe header.
+pub fn stripe_block_idx(hdr: StripeShardHeader) -> u8 {
+    if (hdr.flags & STRIPE_FLAG_MULTI_BLOCK) == 0u8 {
+        return 0u8
+    }
+    hdr.reserved & 0x0fu8
+}
+
+/// Returns block count encoded in a 0x53 stripe header.
+pub fn stripe_block_count(hdr: StripeShardHeader) -> u8 {
+    if (hdr.flags & STRIPE_FLAG_MULTI_BLOCK) == 0u8 {
+        return 1u8
+    }
+    ((hdr.reserved >> 4u8) & 0x0fu8) + 1u8
+}
+
+/// Writes a 20-byte 0x53 Cauchy FEC header into dst.
+pub fn encode_stripe_header(mut dst: [u8], hdr: StripeShardHeader) fails { ProtoError } {
+    if dst.len() < STRIPE_HEADER_LEN { fail .BufferTooSmall }
+    dst[0u64] = STRIPE_MAGIC
+    dst[1u64] = hdr.flags
+    dst[2u64] = hdr.k
+    dst[3u64] = hdr.m
+    dst[4u64] = hdr.shard_idx
+    dst[5u64] = hdr.reserved
+    put_u16_le(mut dst, 6u64, hdr.shard_len)
+    put_u32_le(mut dst, 8u64, hdr.epoch)
+    put_u32_le(mut dst, 12u64, hdr.frame_id)
+    put_u32_le(mut dst, 16u64, hdr.orig_len)
+}
+
+/// Encodes a complete 0x53 Cauchy FEC shard packet.
+pub fn encode_stripe_packet(hdr: StripeShardHeader, payload: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STRIPE_HEADER_LEN + payload.len())
+    out.push_byte(STRIPE_MAGIC)
+    out.push_byte(hdr.flags)
+    out.push_byte(hdr.k)
+    out.push_byte(hdr.m)
+    out.push_byte(hdr.shard_idx)
+    out.push_byte(hdr.reserved)
+    out.push_u16_le(hdr.shard_len)
+    out.push_u32_le(hdr.epoch)
+    out.push_u32_le(hdr.frame_id)
+    out.push_u32_le(hdr.orig_len)
+    if payload.len() > 0u64 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and validates a 20-byte 0x53 Cauchy FEC shard header.
+pub fn decode_stripe_header(pkt: [u8]) -> StripeShardHeader fails { ProtoError } {
+    if pkt.len() < STRIPE_HEADER_LEN { fail .Truncated }
+    if pkt[0u64] != STRIPE_MAGIC { fail .BadMagic }
+    let hdr: StripeShardHeader = StripeShardHeader {
+        magic: pkt[0u64]
+        flags: pkt[1u64]
+        k: pkt[2u64]
+        m: pkt[3u64]
+        shard_idx: pkt[4u64]
+        reserved: pkt[5u64]
+        shard_len: get_u16_le(pkt, 6u64)
+        epoch: get_u32_le(pkt, 8u64)
+        frame_id: get_u32_le(pkt, 12u64)
+        orig_len: get_u32_le(pkt, 16u64)
+    }
+    let total: u16 = hdr.k.to_u16() + hdr.m.to_u16()
+    if hdr.k == 0u8 || hdr.m > STRIPE_MAX_PARITY || total > STRIPE_MAX_SHARDS.to_u16() || hdr.shard_idx.to_u16() >= total {
+        fail .InvalidStripeParams
+    }
+    if (hdr.flags & STRIPE_FLAG_MULTI_BLOCK) != 0u8 {
+        if stripe_block_idx(hdr) >= stripe_block_count(hdr) {
+            fail .InvalidStripeParams
+        }
+    }
+    if hdr.shard_len == 0u16 {
+        fail .Truncated
+    }
+    let need: u64 = STRIPE_HEADER_LEN + hdr.shard_len.to_u64()
+    if pkt.len() < need {
+        fail .Truncated
+    }
+    hdr
+}
+
+/// Decodes a 0x53 shard packet into header and payload copy.
+pub fn decode_stripe_packet(pkt: [u8]) -> DecodedStripeShard fails { ProtoError } {
+    let hdr: StripeShardHeader = decode_stripe_header(pkt)?
+    let end: u64 = STRIPE_HEADER_LEN + hdr.shard_len.to_u64()
+    let payload: Vec<u8> = pkt[STRIPE_HEADER_LEN..end].to_vec()
+    DecodedStripeShard { header: hdr, payload: payload }
+}
+
+priv fn validate_audio_params(hdr: AudioFrameHeader) fails { ProtoError } {
+    if hdr.codec != AUDIO_CODEC_PCM16 && hdr.codec != AUDIO_CODEC_OPUS { fail .InvalidCodec }
+    if hdr.channels == 0u8 || hdr.channels > 8u8 || hdr.frame_ms == 0u8
+        || hdr.sample_rate < 8000u32 || hdr.sample_rate > 384000u32
+    {
+        fail .InvalidAudioParams
+    }
+}
+
+/// Writes a 20-byte 0x04 audio frame header into dst.
+pub fn encode_audio_header(mut dst: [u8], hdr: AudioFrameHeader) fails { ProtoError } {
+    if dst.len() < AUDIO_WIRE_HEADER_LEN { fail .BufferTooSmall }
+    validate_audio_params(hdr)?
+    dst[0u64] = AUDIO_WIRE_MAGIC
+    dst[1u64] = hdr.codec
+    dst[2u64] = hdr.channels
+    dst[3u64] = hdr.frame_ms
+    put_u32_le(mut dst, 4u64, hdr.sample_rate)
+    put_u32_le(mut dst, 8u64, hdr.seq)
+    put_u64_le(mut dst, 12u64, hdr.server_pts_us)
+}
+
+/// Builds a complete 0x04 audio packet (20-byte header + payload).
+pub fn encode_audio_frame(hdr: AudioFrameHeader, payload: [u8]) -> Vec<u8> fails { ProtoError } {
+    validate_audio_params(hdr)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(AUDIO_WIRE_HEADER_LEN + payload.len())
+    out.push_byte(AUDIO_WIRE_MAGIC)
+    out.push_byte(hdr.codec)
+    out.push_byte(hdr.channels)
+    out.push_byte(hdr.frame_ms)
+    out.push_u32_le(hdr.sample_rate)
+    out.push_u32_le(hdr.seq)
+    out.push_u64_le(hdr.server_pts_us)
+    if payload.len() > 0u64 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and validates a 20-byte 0x04 audio frame header.
+pub fn decode_audio_header(pkt: [u8]) -> AudioFrameHeader fails { ProtoError } {
+    if pkt.len() < AUDIO_WIRE_HEADER_LEN { fail .Truncated }
+    if pkt[0u64] != AUDIO_WIRE_MAGIC { fail .BadMagic }
+    let hdr: AudioFrameHeader = AudioFrameHeader {
+        magic: pkt[0u64]
+        codec: pkt[1u64]
+        channels: pkt[2u64]
+        frame_ms: pkt[3u64]
+        sample_rate: get_u32_le(pkt, 4u64)
+        seq: get_u32_le(pkt, 8u64)
+        server_pts_us: get_u64_le(pkt, 12u64)
+    }
+    validate_audio_params(hdr)?
+    hdr
+}
+
+/// Decodes a 0x04 audio packet into header and payload copy.
+pub fn decode_audio_frame(pkt: [u8]) -> DecodedAudioFrame fails { ProtoError } {
+    let hdr: AudioFrameHeader = decode_audio_header(pkt)?
+    let payload: Vec<u8> = pkt[AUDIO_WIRE_HEADER_LEN..pkt.len()].to_vec()
+    DecodedAudioFrame { header: hdr, payload: payload }
+}
+
+/// Computes peak absolute sample amplitude and RMS of interleaved PCM16LE samples.
+pub fn analyze_pcm16_energy(pcm: [u8]) -> Pcm16Energy {
+    let n_samples: u64 = pcm.len() / 2u64
+    if n_samples == 0u64 {
+        return Pcm16Energy { peak: 0i32, rms: 0.0f64 }
+    }
+    let peak: i32 = 0i32
+    let sum_sq: f64 = 0.0f64
+    for i in 0u64..n_samples {
+        let s: i16 = u16_to_i16_bits(get_u16_le(pcm, i * 2u64))
+        let v: i32 = s.to_i32()
+        let abs_v: i32 = if v < 0i32 { -v } else { v }
+        if abs_v > peak {
+            peak = abs_v
+        }
+        let fv: f64 = v.to_f64()
+        sum_sq = sum_sq + fv * fv
+    }
+    Pcm16Energy {
+        peak: peak
+        rms: std.f64.sqrt(sum_sq / n_samples.to_f64())
+    }
+}
+
+/// Encodes a compact 5-byte 0x02 mouse move message.
+pub fn encode_binary_mouse_move(nx: f64, ny: f64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    out.push_byte(INPUT_MAGIC_MOUSE_MOVE)
+    out.push_u16_le(norm_to_u16(nx))
+    out.push_u16_le(norm_to_u16(ny))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a compact 7-byte 0x03 mouse button message.
+pub fn encode_binary_mouse_button(button: u8, down: bool, nx: f64, ny: f64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte(INPUT_MAGIC_MOUSE_BUTTON)
+    out.push_byte(button)
+    out.push_byte(if down { 1u8 } else { 0u8 })
+    out.push_u16_le(norm_to_u16(nx))
+    out.push_u16_le(norm_to_u16(ny))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a 0x04 scroll message (6 bytes without position, 10 bytes with position).
+pub fn encode_binary_scroll(has_pos: bool, is_lines: bool, nx: f64, ny: f64, dx: i16, dy: i16) -> Vec<u8> {
+    let cap: u64 = if has_pos { 10u64 } else { 6u64 }
+    let flags: u8 = 0u8
+    if has_pos { flags = flags | INPUT_SCROLL_FLAG_HAS_POS }
+    if is_lines { flags = flags | INPUT_SCROLL_FLAG_LINES }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte(INPUT_MAGIC_SCROLL)
+    out.push_byte(flags)
+    out.push_u16_le(i16_to_u16_bits(dx))
+    out.push_u16_le(i16_to_u16_bits(dy))
+    if has_pos {
+        out.push_u16_le(norm_to_u16(nx))
+        out.push_u16_le(norm_to_u16(ny))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a compact 6-byte 0x05 key down/up message with X11 keysym.
+pub fn encode_binary_key(keysym: u32, down: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64)
+    out.push_byte(INPUT_MAGIC_KEY)
+    out.push_byte(if down { 1u8 } else { 0u8 })
+    out.push_u32_le(keysym)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a C->S binary input packet (0x02/0x03/0x04/0x05).
+pub fn parse_binary_input(data: [u8]) -> Option<BinaryInput> {
+    if data.len() == 0u64 { return .None }
+    match data[0u64] {
+        0x02u8 => {
+            if data.len() >= 17u64 {
+                let raw_x: f64 = std.f64.from_bits(get_u64_le(data, 1u64))
+                let raw_y: f64 = std.f64.from_bits(get_u64_le(data, 9u64))
+                if std.f64.is_nan(raw_x) || std.f64.is_infinite(raw_x)
+                    || std.f64.is_nan(raw_y) || std.f64.is_infinite(raw_y)
+                {
+                    return .None
+                }
+                let nx: f64 = if raw_x < 0.0f64 { 0.0f64 } else if raw_x > 1.0f64 { 1.0f64 } else { raw_x }
+                let ny: f64 = if raw_y < 0.0f64 { 0.0f64 } else if raw_y > 1.0f64 { 1.0f64 } else { raw_y }
+                return .Some(.MouseMove { x: nx, y: ny })
+            }
+            if data.len() >= 5u64 {
+                let nx: f64 = u16_to_norm(get_u16_le(data, 1u64))
+                let ny: f64 = u16_to_norm(get_u16_le(data, 3u64))
+                return .Some(.MouseMove { x: nx, y: ny })
+            }
+            .None
+        }
+        0x03u8 => {
+            if data.len() < 7u64 { return .None }
+            .Some(.MouseButton {
+                button: data[1u64]
+                down: data[2u64] != 0u8
+                x: u16_to_norm(get_u16_le(data, 3u64))
+                y: u16_to_norm(get_u16_le(data, 5u64))
+            })
+        }
+        0x04u8 => {
+            if data.len() < 6u64 { return .None }
+            let flags: u8 = data[1u64]
+            if (flags & INPUT_SCROLL_FLAG_HAS_POS) != 0u8 && data.len() < 10u64 {
+                return .None
+            }
+            let dx: i16 = u16_to_i16_bits(get_u16_le(data, 2u64))
+            let dy: i16 = u16_to_i16_bits(get_u16_le(data, 4u64))
+            if (flags & INPUT_SCROLL_FLAG_LINES) != 0u8 {
+                return .Some(.ScrollLines { dx: dx, dy: dy })
+            }
+            if (flags & INPUT_SCROLL_FLAG_HAS_POS) != 0u8 {
+                return .Some(.ScrollPixels {
+                    has_pos: true
+                    x: u16_to_norm(get_u16_le(data, 6u64))
+                    y: u16_to_norm(get_u16_le(data, 8u64))
+                    dx: dx
+                    dy: dy
+                })
+            }
+            .Some(.ScrollPixels { has_pos: false, x: 0.0f64, y: 0.0f64, dx: dx, dy: dy })
+        }
+        0x05u8 => {
+            if data.len() < 6u64 { return .None }
+            .Some(.Key {
+                keysym: get_u32_le(data, 2u64)
+                down: data[1u64] != 0u8
+            })
+        }
+        _ => .None
+    }
+}
+
+/// Computes the 8-bit rotating XOR checksum over the first 9 barcode bytes.
+@overflow(wrap)
+pub fn compute_barcode_checksum(data: [u8; 9]) -> u8 {
+    let c: u8 = 0x5Au8
+    for i in 0u64..9u64 {
+        c = c ^ data[i]
+        c = (c << 1u8) | (c >> 7u8)
+    }
+    c
+}
+
+/// Encodes a 24-bit frame index and Unix microsecond wall clock into a 10-byte barcode payload.
+pub fn encode_barcode_payload(frame_idx: u64, wall_unix_us: u64) -> [u8; 10] {
+    let out: [u8; 10] = [0u8; 10]
+    let f24: u32 = (frame_idx & 0xff_ffffu64).to_u32()
+    let wall_ms: u32 = ((wall_unix_us / 1000u64) & 0xffff_ffffu64).to_u32()
+    let sub_ms: u8 = ((wall_unix_us % 1000u64) / 4u64).to_u8()
+    out[0u64] = BARCODE_MAGIC
+    out[1u64] = ((f24 >> 16u32) & 0xffu32).to_u8()
+    out[2u64] = ((f24 >> 8u32) & 0xffu32).to_u8()
+    out[3u64] = (f24 & 0xffu32).to_u8()
+    out[4u64] = ((wall_ms >> 24u32) & 0xffu32).to_u8()
+    out[5u64] = ((wall_ms >> 16u32) & 0xffu32).to_u8()
+    out[6u64] = ((wall_ms >> 8u32) & 0xffu32).to_u8()
+    out[7u64] = (wall_ms & 0xffu32).to_u8()
+    out[8u64] = sub_ms
+    let prefix: [u8; 9] = [
+        out[0u64], out[1u64], out[2u64], out[3u64], out[4u64],
+        out[5u64], out[6u64], out[7u64], out[8u64],
+    ]
+    out[9u64] = compute_barcode_checksum(prefix)
+    out
+}
+
+/// Validates magic and checksum of a 10-byte barcode payload and extracts its fields.
+pub fn decode_barcode_payload(raw: [u8; 10]) -> Option<BarcodePayload> {
+    if raw[0u64] != BARCODE_MAGIC { return .None }
+    let prefix: [u8; 9] = [
+        raw[0u64], raw[1u64], raw[2u64], raw[3u64], raw[4u64],
+        raw[5u64], raw[6u64], raw[7u64], raw[8u64],
+    ]
+    if raw[9u64] != compute_barcode_checksum(prefix) { return .None }
+    let frame_idx: u32 = (raw[1u64].to_u32() << 16u32)
+        | (raw[2u64].to_u32() << 8u32)
+        | raw[3u64].to_u32()
+    let wall_ms: u32 = get_u32_be(raw, 4u64)
+    .Some(BarcodePayload {
+        frame_idx: frame_idx
+        wall_ms: wall_ms
+        sub_ms_4us: raw[8u64]
+    })
+}

@@ -1,0 +1,43 @@
+class Rhage < Formula
+  desc "Sub-frame 4:4:4 remote desktop server powered by Blood, WebCodecs, and WebTransport"
+  homepage "https://github.com/Zingzy/rhage"
+  version "__VERSION__"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/Zingzy/rhage/releases/download/v__VERSION__/rhage-darwin-arm64.tar.gz"
+      sha256 "__SHA256_DARWIN_ARM64__"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/Zingzy/rhage/releases/download/v__VERSION__/rhage-linux-x86_64.tar.gz"
+      sha256 "__SHA256_LINUX_X86_64__"
+    end
+
+    on_arm do
+      url "https://github.com/Zingzy/rhage/releases/download/v__VERSION__/rhage-linux-aarch64.tar.gz"
+      sha256 "__SHA256_LINUX_AARCH64__"
+    end
+  end
+
+  def install
+    bin.install "rhage"
+  end
+
+  def caveats
+    <<~EOS
+      Verify capture, encoder, and OS permission readiness with:
+        rhage doctor
+
+      On macOS, grant Screen Recording and Accessibility permissions to your terminal or rhage binary.
+      If updating an ad-hoc signed binary resets TCC permissions, re-enable them in System Settings.
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/rhage --version")
+  end
+end

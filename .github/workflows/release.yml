@@ -1,0 +1,224 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  BLOOD_VERSION: v0.0.28
+  IMAGE_NAME: ghcr.io/zingzy/rhage
+
+jobs:
+  verify:
+    name: Verify core tests, Web SDK, WASM FEC & embedded assets
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install wasm32 toolchain deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: ./scripts/install-blood.sh
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Run pure Blood core tests
+        run: make test-core
+      - name: Run canonical Web SDK tests
+        run: make test-sdk
+      - name: Build WASM FEC and verify assets.blood freshness
+        run: |
+          make build-wasm
+          node packages/ws_server/gen_assets.mjs
+          if ! git diff --exit-code -- packages/ws_server/src/assets.blood; then
+            echo "ERROR: packages/ws_server/src/assets.blood is stale; run 'make build-wasm' and commit the updated file" >&2
+            exit 1
+          fi
+
+  build-linux-x86_64:
+    name: Build Linux x86_64 (Ubuntu 22.04 glibc 2.35)
+    needs: [verify]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl clang lld build-essential pkg-config binutils \
+            libx264-dev libopus0 libx11-dev libxext-dev libxdamage-dev \
+            libxfixes-dev libxrandr-dev libxtst-dev libgl-dev
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: ./scripts/install-blood.sh
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build and verify rhage-linux-x86_64
+        run: |
+          BLOOD_NO_RELR=1 BLOOD_CPU=x86-64-v2 make build-linux
+          if readelf -d bin/rhage | grep -E 'NEEDED.*(opus|nvenc|nvidia-encode|vaapi|libva|pipewire)'; then
+            echo "ERROR: forbidden DT_NEEDED dependency found" >&2
+            exit 1
+          fi
+          if readelf -d bin/rhage | grep -q RELR; then
+            echo "ERROR: DT_RELR entry found in bin/rhage" >&2
+            readelf -d bin/rhage | grep RELR >&2 || true
+            exit 1
+          fi
+          if objdump -T bin/rhage | grep -q 'GLIBC_PRIVATE'; then
+            echo "ERROR: binary references GLIBC_PRIVATE symbols" >&2
+            objdump -T bin/rhage | grep 'GLIBC_PRIVATE' >&2 || true
+            exit 1
+          fi
+          MAX_GLIBC="$(objdump -T bin/rhage | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/GLIBC_//' | sort -V | tail -n 1 || true)"
+          if [ -n "$MAX_GLIBC" ] && [ "$(printf '2.35\n%s\n' "$MAX_GLIBC" | sort -V | tail -n 1)" != "2.35" ]; then
+            echo "ERROR: binary requires GLIBC_${MAX_GLIBC} > 2.35" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          tar -C bin -czf dist/rhage-linux-x86_64.tar.gz rhage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhage-linux-x86_64
+          path: dist/rhage-linux-x86_64.tar.gz
+
+  build-linux-aarch64:
+    name: Build Linux aarch64 (Ubuntu 22.04 glibc 2.35)
+    needs: [verify]
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl clang lld build-essential pkg-config binutils \
+            libx264-dev libopus0 libx11-dev libxext-dev libxdamage-dev \
+            libxfixes-dev libxrandr-dev libxtst-dev libgl-dev
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: ./scripts/install-blood.sh
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build and verify rhage-linux-aarch64
+        run: |
+          BLOOD_NO_RELR=1 make build-linux
+          if readelf -d bin/rhage | grep -E 'NEEDED.*(opus|nvenc|nvidia-encode|vaapi|libva|pipewire)'; then
+            echo "ERROR: forbidden DT_NEEDED dependency found" >&2
+            exit 1
+          fi
+          if readelf -d bin/rhage | grep -q RELR; then
+            echo "ERROR: DT_RELR entry found in bin/rhage" >&2
+            readelf -d bin/rhage | grep RELR >&2 || true
+            exit 1
+          fi
+          if objdump -T bin/rhage | grep -q 'GLIBC_PRIVATE'; then
+            echo "ERROR: binary references GLIBC_PRIVATE symbols" >&2
+            objdump -T bin/rhage | grep 'GLIBC_PRIVATE' >&2 || true
+            exit 1
+          fi
+          MAX_GLIBC="$(objdump -T bin/rhage | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/GLIBC_//' | sort -V | tail -n 1 || true)"
+          if [ -n "$MAX_GLIBC" ] && [ "$(printf '2.35\n%s\n' "$MAX_GLIBC" | sort -V | tail -n 1)" != "2.35" ]; then
+            echo "ERROR: binary requires GLIBC_${MAX_GLIBC} > 2.35" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          tar -C bin -czf dist/rhage-linux-aarch64.tar.gz rhage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhage-linux-aarch64
+          path: dist/rhage-linux-aarch64.tar.gz
+
+  build-macos-arm64:
+    name: Build macOS arm64
+    needs: [verify]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: ./scripts/install-blood.sh
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build rhage-darwin-arm64
+        run: |
+          make build-macos
+          mkdir -p dist
+          tar -C bin -czf dist/rhage-darwin-arm64.tar.gz rhage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhage-darwin-arm64
+          path: dist/rhage-darwin-arm64.tar.gz
+
+  publish:
+    name: Publish GitHub Release & Homebrew formula
+    needs: [build-linux-x86_64, build-linux-aarch64, build-macos-arm64]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS and Homebrew formula
+        run: |
+          cd dist
+          sha256sum \
+            rhage-linux-x86_64.tar.gz \
+            rhage-linux-aarch64.tar.gz \
+            rhage-darwin-arm64.tar.gz \
+            > SHA256SUMS.txt
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA_DARWIN_ARM64="$(awk '$2 == "rhage-darwin-arm64.tar.gz" {print $1}' SHA256SUMS.txt)"
+          SHA_LINUX_X86_64="$(awk '$2 == "rhage-linux-x86_64.tar.gz" {print $1}' SHA256SUMS.txt)"
+          SHA_LINUX_AARCH64="$(awk '$2 == "rhage-linux-aarch64.tar.gz" {print $1}' SHA256SUMS.txt)"
+          sed \
+            -e "s/__VERSION__/${VERSION}/g" \
+            -e "s/__SHA256_DARWIN_ARM64__/${SHA_DARWIN_ARM64}/g" \
+            -e "s/__SHA256_LINUX_X86_64__/${SHA_LINUX_X86_64}/g" \
+            -e "s/__SHA256_LINUX_AARCH64__/${SHA_LINUX_AARCH64}/g" \
+            ../scripts/homebrew-formula.rb.tmpl > rhage.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: dist/rhage.rb
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            dist/rhage-linux-x86_64.tar.gz \
+            dist/rhage-linux-aarch64.tar.gz \
+            dist/rhage-darwin-arm64.tar.gz \
+            dist/SHA256SUMS.txt \
+            dist/rhage.rb \
+            --generate-notes
+
+  docker:
+    name: Push multi-arch Docker image
+    needs: [verify]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            BLOOD_VERSION=${{ env.BLOOD_VERSION }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.ref_name }}

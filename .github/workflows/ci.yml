@@ -1,0 +1,189 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: v0.0.28
+
+jobs:
+  pure-core:
+    name: Pure Blood cores (proto, fec, flow, ws_server)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: ./scripts/install-blood.sh
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Run pure Blood package tests
+        run: make test-core
+
+  wasm-fec:
+    name: WASM FEC build & Node test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install clang and lld for wasm32-unknown-unknown
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: ./scripts/install-blood.sh
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build packages/fec to wasm32-unknown-unknown and verify assets.blood freshness
+        run: |
+          make build-wasm
+          node packages/ws_server/gen_assets.mjs
+          if ! git diff --exit-code -- packages/ws_server/src/assets.blood; then
+            echo "ERROR: packages/ws_server/src/assets.blood is stale; run 'make build-wasm' and commit the updated file" >&2
+            exit 1
+          fi
+      - name: Verify WASM module in Node
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            const bytes = fs.readFileSync("web/pulse-fec.wasm");
+            assert.ok(bytes.byteLength > 8, "wasm empty");
+            assert.deepEqual([...bytes.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], "valid wasm magic");
+            const { instance } = await WebAssembly.instantiate(bytes, {});
+            assert.ok(instance.exports, "exports present");
+            console.log("WASM OK:", bytes.byteLength, "bytes, exports:", Object.keys(instance.exports));
+          '
+
+  web-sdk:
+    name: Web SDK (@zingzy/rhage-client)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run canonical Web SDK tests
+        run: node web/test-sdk.mjs
+
+  linux:
+    name: Linux ubuntu-22.04 (glibc 2.35) host
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux X11, libx264, Opus, and Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            clang \
+            lld \
+            build-essential \
+            pkg-config \
+            binutils \
+            libx264-dev \
+            libopus0 \
+            libx11-dev \
+            libxext-dev \
+            libxdamage-dev \
+            libxfixes-dev \
+            libxrandr-dev \
+            libxtst-dev \
+            libgl-dev \
+            xsel \
+            xvfb
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: ./scripts/install-blood.sh
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Compile and run v8_engine.c C11 -Werror selftest (if present)
+        run: |
+          V8_SRC="$(find packages/capture_linux -name v8_engine.c 2>/dev/null | head -n 1)"
+          if [ -n "$V8_SRC" ]; then
+            V8_DIR="$(dirname "$V8_SRC")"
+            cc -std=c11 -O2 -Wall -Wextra -Werror -DV8_NO_X11 -DV8_SELFTEST_MAIN \
+              "$V8_SRC" -I"$V8_DIR" -lx264 -lm -o /tmp/v8_selftest
+            /tmp/v8_selftest
+          else
+            echo "v8_engine.c not found yet, skipping selftest"
+          fi
+      - name: Build Linux rhage binary (BLOOD_NO_RELR=1, BLOOD_CPU=x86-64-v2)
+        run: BLOOD_NO_RELR=1 BLOOD_CPU=x86-64-v2 make build-linux
+      - name: Verify zero DT_NEEDED on opus/nvenc/vaapi/pipewire, zero DT_RELR, and GLIBC <= 2.35
+        run: |
+          echo "=== DT_NEEDED ==="
+          readelf -d bin/rhage | grep NEEDED
+          if readelf -d bin/rhage | grep -E 'NEEDED.*(opus|nvenc|nvidia-encode|vaapi|libva|pipewire)'; then
+            echo "ERROR: forbidden DT_NEEDED dependency found (must be dlopen'd)" >&2
+            exit 1
+          fi
+          echo "=== DT_RELR check ==="
+          if readelf -d bin/rhage | grep -q RELR; then
+            echo "ERROR: DT_RELR entry found in bin/rhage" >&2
+            readelf -d bin/rhage | grep RELR >&2 || true
+            exit 1
+          fi
+          echo "=== ldd ==="
+          ldd bin/rhage
+          if ldd bin/rhage | grep -E 'libopus|libnvidia-encode|libva\.|libpipewire'; then
+            echo "ERROR: forbidden shared library linked via ldd" >&2
+            exit 1
+          fi
+          echo "=== GLIBC floor check (<= 2.35, no GLIBC_PRIVATE) ==="
+          if objdump -T bin/rhage | grep -q 'GLIBC_PRIVATE'; then
+            echo "ERROR: binary references GLIBC_PRIVATE symbols" >&2
+            objdump -T bin/rhage | grep 'GLIBC_PRIVATE' >&2 || true
+            exit 1
+          fi
+          MAX_GLIBC="$(objdump -T bin/rhage | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/GLIBC_//' | sort -V | tail -n 1 || true)"
+          echo "Max GLIBC version required: ${MAX_GLIBC:-none}"
+          if [ -n "$MAX_GLIBC" ]; then
+            HIGHEST="$(printf '2.35\n%s\n' "$MAX_GLIBC" | sort -V | tail -n 1)"
+            if [ "$HIGHEST" != "2.35" ]; then
+              echo "ERROR: binary requires GLIBC_${MAX_GLIBC}, exceeding Ubuntu 22.04 floor 2.35" >&2
+              exit 1
+            fi
+          fi
+      - name: Run doctor smoke check
+        run: xvfb-run -a bash -c './bin/rhage doctor --display "$DISPLAY"'
+      - name: Run capture_linux tests (if present)
+        run: |
+          if [ -f packages/capture_linux/package.blood ]; then
+            xvfb-run -a bash -c 'cd packages/capture_linux && blood test'
+          fi
+
+  macos:
+    name: macOS Apple Silicon (arm64) host
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: ./scripts/install-blood.sh
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH" && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build macOS rhage binary
+        run: make build-macos
+      - name: Run doctor smoke check
+        run: ./bin/rhage doctor --wt-port 0
+      - name: Run capture_macos tests (if present)
+        run: |
+          if [ -f packages/capture_macos/package.blood ]; then
+            (cd packages/capture_macos && blood test)
+          fi
+
+  docker:
+    name: Docker Ubuntu 22.04 build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build rhage Docker image
+        run: docker build --build-arg BLOOD_VERSION="${{ env.BLOOD_VERSION }}" -t ghcr.io/zingzy/rhage:ci .

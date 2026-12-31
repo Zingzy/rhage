@@ -1,0 +1,638 @@
+namespace rhage
+
+priv const MAX_WT_CTRL_RX_BYTES: u64 = 262_144
+
+pub struct WsViewer {
+    pub fd: i32
+    pub paused: bool
+    pub needs_keyframe: bool
+    pub flow: rhage_flow.FlowController
+}
+
+pub struct WtViewer {
+    pub conn: u64
+    pub session: u64
+    pub ctrl_stream: Option<u64>
+    pub ctrl_rx: str
+    pub paused: bool
+    pub needs_keyframe: bool
+    pub last_frame_shards: i32
+    pub flow: rhage_flow.FlowController
+    pub fec: rhage_fec.AdaptiveFecController
+}
+
+pub struct SessionHub {
+    pub ws_viewers: Vec<WsViewer>
+    pub wt_viewers: Vec<WtViewer>
+    pub force_idr: bool
+    pub adaptive_fec: bool
+    pub min_fec_loss: f64
+    pub fec_shards_sent: u64
+    pub wt_uni_fallbacks: u64
+    pub total_pongs: u64
+}
+
+pub fn SessionHub.new(adaptive_fec: bool, min_fec_loss: f64) -> SessionHub {
+    SessionHub {
+        ws_viewers: []
+        wt_viewers: []
+        force_idr: true
+        adaptive_fec: adaptive_fec
+        min_fec_loss: min_fec_loss
+        fec_shards_sent: 0
+        wt_uni_fallbacks: 0
+        total_pongs: 0
+    }
+}
+
+pub fn SessionHub.active_viewer_count(h: SessionHub) -> u64 {
+    let n: u64 = 0
+    for v in h.ws_viewers {
+        if !v.paused { n += 1 }
+    }
+    for v in h.wt_viewers {
+        if !v.paused { n += 1 }
+    }
+    n
+}
+
+pub fn SessionHub.total_viewer_count(h: SessionHub) -> u64 {
+    h.ws_viewers.len() + h.wt_viewers.len()
+}
+
+pub fn build_hello_json(p: StreamProfile) -> str {
+    rhage_proto.encode_control_message(.Hello {
+        msg: rhage_proto.HelloMessage {
+            codec: p.codec.clone()
+            profile: p.profile.clone()
+            chroma: p.chroma.clone()
+            w: p.width
+            h: p.height
+            fps: p.fps
+            audio: p.audio
+            allow_input: p.allow_input
+        }
+    })
+}
+
+pub fn SessionHub.add_ws(
+    mut h: SessionHub,
+    fd: i32,
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    profile: StreamProfile,
+    cached_cursor: Option<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    h.remove_ws(fd)
+    h.ws_viewers.push(WsViewer {
+        fd: fd
+        paused: false
+        needs_keyframe: true
+        flow: rhage_flow.FlowController.new()
+    })
+    h.force_idr = true
+    let _ = tcp.send_ws_text(fd, build_hello_json(profile))
+    if cached_cursor is .Some(cpkt) {
+        let _ = tcp.send_ws_binary(fd, cpkt.view_of())
+    }
+}
+
+pub fn SessionHub.remove_ws(mut h: SessionHub, fd: i32) {
+    let i: u64 = 0
+    while i < h.ws_viewers.len() {
+        if h.ws_viewers[i].fd == fd {
+            let _ = h.ws_viewers.swap_remove(i) catch { _ => break }
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn SessionHub.add_wt(
+    mut h: SessionHub,
+    conn: u64,
+    session: u64,
+    mut wt: rhage_webtransport.RhageWTServer,
+    profile: StreamProfile,
+    cached_cursor: Option<Vec<u8>>,
+) {
+    h.remove_wt_session(conn, session)
+    let ctrl_stream = wt.open_bidi_stream(conn, session)
+    if ctrl_stream is .Some(sid) {
+        let hello_line = "${build_hello_json(profile)}\n"
+        let _ = wt.send_stream(conn, sid, hello_line, false)
+    }
+    if cached_cursor is .Some(cpkt) {
+        if cpkt.len() <= rhage_webtransport.WT_FEC_DATAGRAM_BYTES {
+            let _ = wt.send_datagram(conn, session, cpkt.view_of())
+        } else if wt.open_uni_stream(conn, session) is .Some(uid) {
+            let _ = wt.send_stream(conn, uid, cpkt.view_of(), true)
+        }
+    }
+    h.wt_viewers.push(WtViewer {
+        conn: conn
+        session: session
+        ctrl_stream: ctrl_stream
+        ctrl_rx: ""
+        paused: false
+        needs_keyframe: true
+        last_frame_shards: 4
+        flow: rhage_flow.FlowController.new()
+        fec: rhage_fec.AdaptiveFecController.new(rhage_fec.default_adaptive_fec_config())
+    })
+    h.force_idr = true
+}
+
+pub fn SessionHub.attach_wt_bidi(
+    mut h: SessionHub,
+    conn: u64,
+    session: u64,
+    stream: u64,
+    mut wt: rhage_webtransport.RhageWTServer,
+    profile: StreamProfile,
+) {
+    for i in 0..h.wt_viewers.len() {
+        if h.wt_viewers[i].conn == conn && h.wt_viewers[i].session == session {
+            h.wt_viewers[i].ctrl_stream = .Some(stream)
+            let hello_line = "${build_hello_json(profile)}\n"
+            let _ = wt.send_stream(conn, stream, hello_line, false)
+            return
+        }
+    }
+}
+
+pub fn SessionHub.remove_wt_session(mut h: SessionHub, conn: u64, session: u64) {
+    let i: u64 = 0
+    while i < h.wt_viewers.len() {
+        if h.wt_viewers[i].conn == conn && h.wt_viewers[i].session == session {
+            let _ = h.wt_viewers.swap_remove(i) catch { _ => break }
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn SessionHub.remove_wt_conn(mut h: SessionHub, conn: u64) {
+    let i: u64 = 0
+    while i < h.wt_viewers.len() {
+        if h.wt_viewers[i].conn == conn {
+            let _ = h.wt_viewers.swap_remove(i) catch { _ => break }
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn put_wt_server(
+    mut slot: Option<rhage_webtransport.RhageWTServer>,
+    move val: rhage_webtransport.RhageWTServer,
+) needs { rhage_webtransport.UdpBatchSys } {
+    let old = std.mem.replace(mut slot, .Some(move val))
+    if move old is .Some(w) { w.close() }
+}
+
+pub fn SessionHub.broadcast_hello(
+    mut h: SessionHub,
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+    profile: StreamProfile,
+) needs { std.sys.Net, std.sys.Poll, rhage_webtransport.UdpBatchSys } {
+    let hello = build_hello_json(profile)
+    for i in 0..h.ws_viewers.len() {
+        h.ws_viewers[i].needs_keyframe = true
+        let _ = tcp.send_ws_text(h.ws_viewers[i].fd, hello)
+    }
+    let taken_wt = std.mem.replace(mut wt_opt, .None)
+    if move taken_wt is .Some(wt) {
+        let hello_line = "$hello\n"
+        for i in 0..h.wt_viewers.len() {
+            h.wt_viewers[i].needs_keyframe = true
+            if h.wt_viewers[i].ctrl_stream is .Some(sid) {
+                let _ = wt.send_stream(h.wt_viewers[i].conn, sid, hello_line, false)
+            }
+        }
+        put_wt_server(mut wt_opt, move wt)
+    }
+    h.force_idr = true
+}
+
+priv fn send_wt_reply(
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+    conn: u64,
+    sid: u64,
+    line: str,
+) needs { rhage_webtransport.UdpBatchSys } {
+    let taken_wt = std.mem.replace(mut wt_opt, .None)
+    if move taken_wt is .Some(wt) {
+        let _ = wt.send_stream(conn, sid, line, false)
+        put_wt_server(mut wt_opt, move wt)
+    }
+}
+
+priv fn send_control_reply(
+    h: SessionHub,
+    ws_fd: Option<i32>,
+    wt_idx: Option<u64>,
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+    text: str,
+) needs { std.sys.Net, std.sys.Poll, rhage_webtransport.UdpBatchSys } {
+    if ws_fd is .Some(fd) {
+        let _ = tcp.send_ws_text(fd, text)
+    } else if wt_idx is .Some(idx) {
+        if idx < h.wt_viewers.len() {
+            if h.wt_viewers[idx].ctrl_stream is .Some(sid) {
+                send_wt_reply(mut wt_opt, h.wt_viewers[idx].conn, sid, "$text\n")
+            }
+        }
+    }
+}
+
+priv fn truncate_utf8_clip(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let sub: view str = s[0..cut]
+    sub.to_owned()
+}
+
+priv fn handle_control_json(
+    mut h: SessionHub,
+    raw: str,
+    ws_fd: Option<i32>,
+    wt_idx: Option<u64>,
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+    mut engine: HostEngine,
+    now_ns: u64,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    rhage_webtransport.UdpBatchSys,
+    rhage.capture_macos.CaptureNative,
+    rhage_capture_linux.LinuxNative,
+} {
+    let msg = rhage_proto.parse_control_message(raw) catch { _ => return }
+
+    match msg {
+        .Ping { ts } => {
+            h.total_pongs += 1
+            send_control_reply(h, ws_fd, wt_idx, mut tcp, mut wt_opt, rhage_proto.build_pong_json(ts))
+        }
+        .Kf { fid, .. } => {
+            h.force_idr = true
+            if wt_idx is .Some(idx) {
+                if idx < h.wt_viewers.len() {
+                    let sent = h.wt_viewers[idx].last_frame_shards
+                    let lost = if sent > 2 { sent / 4 } else { 1 }
+                    h.wt_viewers[idx].fec.record_nack(fid, sent, lost, lost, 0.0)
+                }
+            }
+        }
+        .Nack { fid, .. } => {
+            h.force_idr = true
+            if wt_idx is .Some(idx) {
+                if idx < h.wt_viewers.len() {
+                    let sent = h.wt_viewers[idx].last_frame_shards
+                    let lost = if sent > 2 { sent / 4 } else { 1 }
+                    h.wt_viewers[idx].fec.record_nack(fid, sent, lost, lost, 0.0)
+                }
+            }
+        }
+        .Ack { fid, .. } => {
+            if wt_idx is .Some(idx) {
+                if idx < h.wt_viewers.len() {
+                    let sent = h.wt_viewers[idx].last_frame_shards
+                    h.wt_viewers[idx].fec.record_ack(fid, sent, 0.0)
+                }
+            }
+        }
+        .FecFeedback { msg: fb } => {
+            if wt_idx is .Some(idx) {
+                if idx < h.wt_viewers.len() {
+                    h.wt_viewers[idx].fec.record_feedback(rhage_fec.FecFeedback {
+                        frame_id: fb.fid
+                        shards_sent: fb.shards_sent
+                        shards_received: fb.shards_received
+                        shards_lost: fb.shards_lost
+                        max_burst: fb.max_burst
+                        outcomes: []
+                        rtt_ms: fb.rtt_ms
+                        jitter_ms: fb.jitter_ms
+                    })
+                }
+            }
+        }
+        .Caps { msg: caps } => {
+            let changed = engine.negotiate_caps(caps.hevc_444, caps.h264_444)
+            h.force_idr = true
+            if changed {
+                h.broadcast_hello(mut tcp, mut wt_opt, engine.profile())
+            }
+        }
+        .Pause => {
+            if ws_fd is .Some(fd) {
+                for i in 0..h.ws_viewers.len() {
+                    if h.ws_viewers[i].fd == fd { h.ws_viewers[i].paused = true }
+                }
+            } else if wt_idx is .Some(idx) {
+                if idx < h.wt_viewers.len() { h.wt_viewers[idx].paused = true }
+            }
+        }
+        .Resume => {
+            if ws_fd is .Some(fd) {
+                for i in 0..h.ws_viewers.len() {
+                    if h.ws_viewers[i].fd == fd {
+                        h.ws_viewers[i].paused = false
+                        h.ws_viewers[i].needs_keyframe = true
+                    }
+                }
+            } else if wt_idx is .Some(idx) {
+                if idx < h.wt_viewers.len() {
+                    h.wt_viewers[idx].paused = false
+                    h.wt_viewers[idx].needs_keyframe = true
+                }
+            }
+            h.force_idr = true
+        }
+        .MouseMove { x, y } => engine.inject_input(.MouseMove { x, y }, now_ns)
+        .MouseButton { button, down, x, y } => engine.inject_input(.MouseButton { button, down, x, y }, now_ns)
+        .ScrollLines { dx, dy } => engine.inject_input(.ScrollLines { dx, dy }, now_ns)
+        .ScrollPixels { x, y, dx, dy, scroll_seq } => {
+            engine.inject_input(.ScrollPixels { has_pos: true, x, y, dx, dy }, now_ns)
+            if scroll_seq > 0 {
+                let p = engine.profile()
+                send_control_reply(h, ws_fd, wt_idx, mut tcp, mut wt_opt, rhage_proto.build_scroll_ack_json(scroll_seq, dx, dy, p.width, p.height))
+            }
+        }
+        .Key { keysym, down } => engine.inject_input(.Key { keysym, down }, now_ns)
+        .Paste { text } => engine.inject_input(.Paste { text }, now_ns)
+        .Release => engine.inject_input(.Release, now_ns)
+        .Clip { msg: cm } => {
+            tcp.state.clipboard_text = truncate_utf8_clip(cm.text, tcp.state.max_clipboard_bytes)
+        }
+        .Punch { addr } => {
+            let sent: u64 = 0
+            let taken_wt = std.mem.replace(mut wt_opt, .None)
+            if move taken_wt is .Some(wt) {
+                sent = wt.punch_peer_checked(addr, rhage_webtransport.DEFAULT_PUNCH_PROBE_COUNT, now_ns) catch { _ => 0 }
+                put_wt_server(mut wt_opt, move wt)
+            }
+            let ack = rhage_proto.encode_control_message(.PunchAck {
+                msg: rhage_proto.PunchAckMessage {
+                    ok: sent > 0
+                    addr: addr
+                    probes_sent: sent.to_i32()
+                    error: if sent > 0 { "" } else { "punch_failed" }
+                }
+            })
+            send_control_reply(h, ws_fd, wt_idx, mut tcp, mut wt_opt, ack)
+        }
+        _ => ()
+    }
+}
+
+pub fn SessionHub.on_ws_text(
+    mut h: SessionHub,
+    fd: i32,
+    text: str,
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+    mut engine: HostEngine,
+    now_ns: u64,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    rhage_webtransport.UdpBatchSys,
+    rhage.capture_macos.CaptureNative,
+    rhage_capture_linux.LinuxNative,
+} {
+    handle_control_json(mut h, text, .Some(fd), .None, mut tcp, mut wt_opt, mut engine, now_ns)
+}
+
+pub fn SessionHub.on_binary_input(
+    mut h: SessionHub,
+    data: [u8],
+    mut engine: HostEngine,
+    now_ns: u64,
+) needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative } {
+    let .Some(inp) = rhage_proto.parse_binary_input(data) else { return }
+    match inp {
+        .MouseMove { x, y } => engine.inject_input(.MouseMove { x, y }, now_ns)
+        .MouseButton { button, down, x, y } => engine.inject_input(.MouseButton { button, down, x, y }, now_ns)
+        .ScrollLines { dx, dy } => engine.inject_input(.ScrollLines { dx: dx.to_f64(), dy: dy.to_f64() }, now_ns)
+        .ScrollPixels { has_pos, x, y, dx, dy } => engine.inject_input(.ScrollPixels { has_pos, x, y, dx: dx.to_f64(), dy: dy.to_f64() }, now_ns)
+        .Key { keysym, down } => engine.inject_input(.Key { keysym, down }, now_ns)
+    }
+}
+
+pub fn SessionHub.on_wt_stream_data(
+    mut h: SessionHub,
+    conn: u64,
+    stream: u64,
+    bytes: [u8],
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+    mut engine: HostEngine,
+    now_ns: u64,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    rhage_webtransport.UdpBatchSys,
+    rhage.capture_macos.CaptureNative,
+    rhage_capture_linux.LinuxNative,
+} {
+    let found_idx: Option<u64> = .None
+    for i in 0..h.wt_viewers.len() {
+        if h.wt_viewers[i].conn == conn {
+            if h.wt_viewers[i].ctrl_stream == .Some(stream) {
+                found_idx = .Some(i)
+                break
+            }
+            if found_idx.is_none() {
+                found_idx = .Some(i)
+            }
+        }
+    }
+    let .Some(idx) = found_idx else { return }
+    h.wt_viewers[idx].ctrl_stream = .Some(stream)
+    let chunk = std.text.from_utf8_lossy(bytes)
+    if h.wt_viewers[idx].ctrl_rx.len() + chunk.len() > MAX_WT_CTRL_RX_BYTES {
+        h.wt_viewers[idx].ctrl_rx = ""
+        return
+    }
+    h.wt_viewers[idx].ctrl_rx.push(chunk)
+    let rx_buf = std.mem.take(mut h.wt_viewers[idx].ctrl_rx)
+    let rx_bytes: [u8] = rx_buf
+    let rx_len = rx_bytes.len()
+    let pos: u64 = 0
+    let processed: u64 = 0
+    while pos < rx_len && processed < 64 {
+        let nl = std.bytes.find(rx_bytes, pos, rx_len, b"\n")
+        if nl >= rx_len { break }
+        let line_view: view str = rx_buf[pos..nl]
+        let line = line_view.to_owned().trim()
+        pos = nl + 1
+        processed += 1
+        if !line.is_empty() {
+            handle_control_json(mut h, line, .None, .Some(idx), mut tcp, mut wt_opt, mut engine, now_ns)
+        }
+    }
+    if pos < rx_len {
+        let tail_view: view str = rx_buf[pos..rx_len]
+        h.wt_viewers[idx].ctrl_rx = tail_view.to_owned()
+    }
+}
+
+pub fn SessionHub.on_wt_datagram(
+    mut h: SessionHub,
+    conn: u64,
+    session: u64,
+    bytes: [u8],
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+    mut engine: HostEngine,
+    now_ns: u64,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    rhage_webtransport.UdpBatchSys,
+    rhage.capture_macos.CaptureNative,
+    rhage_capture_linux.LinuxNative,
+} {
+    if bytes.len() == 0 { return }
+    if bytes[0] == '{' {
+        let found_idx: Option<u64> = .None
+        for i in 0..h.wt_viewers.len() {
+            if h.wt_viewers[i].conn == conn && h.wt_viewers[i].session == session {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let text = std.text.from_utf8_lossy(bytes)
+        handle_control_json(mut h, text.trim(), .None, found_idx, mut tcp, mut wt_opt, mut engine, now_ns)
+    } else {
+        h.on_binary_input(bytes, mut engine, now_ns)
+    }
+}
+
+pub fn SessionHub.broadcast_video(
+    mut h: SessionHub,
+    pkt: EncodedVideoPacket,
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+) needs { std.sys.Net, std.sys.Poll, rhage_webtransport.UdpBatchSys } {
+    for i in 0..h.ws_viewers.len() {
+        if h.ws_viewers[i].paused { continue }
+        if h.ws_viewers[i].needs_keyframe && !pkt.is_keyframe { continue }
+        if pkt.is_keyframe { h.ws_viewers[i].needs_keyframe = false }
+        let _ = tcp.send_ws_binary(h.ws_viewers[i].fd, pkt.wire_06.view_of())
+    }
+
+    let taken_wt = std.mem.replace(mut wt_opt, .None)
+    if move taken_wt is .Some(wt) {
+        let fclass: rhage_fec.FecFrameClass = if pkt.is_keyframe { .Idr } else { .Normal }
+        for i in 0..h.wt_viewers.len() {
+            if h.wt_viewers[i].paused { continue }
+            if h.wt_viewers[i].needs_keyframe && !pkt.is_keyframe { continue }
+            if pkt.is_keyframe { h.wt_viewers[i].needs_keyframe = false }
+
+            let conn = h.wt_viewers[i].conn
+            let sess = h.wt_viewers[i].session
+            let eff_loss = h.wt_viewers[i].fec.stats().effective_loss_rate
+            let use_loss = if h.min_fec_loss > eff_loss { h.min_fec_loss } else { eff_loss }
+
+            let shards_opt: Option<Vec<Vec<u8>>> = if h.adaptive_fec && eff_loss > h.min_fec_loss {
+                let enc: Option<rhage_fec.EncodedAdaptiveFrame> = try {
+                    .Some(h.wt_viewers[i].fec.encode_frame_interleaved(pkt.wire_06.view_of(), pkt.epoch, pkt.frame_id, fclass)?)
+                } catch {
+                    _ => .None
+                }
+                match move enc {
+                    .Some(ef) => .Some(ef.packets)
+                    .None => .None
+                }
+            } else {
+                let raw: Option<Vec<Vec<u8>>> = try {
+                    .Some(rhage_fec.chunk_udp_fec_frame(pkt.wire_06.view_of(), pkt.epoch, pkt.frame_id, pkt.is_keyframe, use_loss)?)
+                } catch {
+                    _ => .None
+                }
+                match move raw {
+                    .Some(pkts) => .Some(rhage_fec.interleave_shards(move pkts))
+                    .None => .None
+                }
+            }
+
+            match move shards_opt {
+                .Some(shards) => {
+                    let shard_count = shards.len()
+                    h.wt_viewers[i].last_frame_shards = if shard_count > 0 { shard_count.to_i32() } else { 1 }
+                    let sent_count: u64 = 0
+                    for s in shards {
+                        if wt.send_datagram(conn, sess, s.view_of()) {
+                            h.fec_shards_sent += 1
+                            sent_count += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if sent_count == 0 {
+                        if wt.open_uni_stream(conn, sess) is .Some(uid) {
+                            let _ = wt.send_stream(conn, uid, pkt.wire_06.view_of(), true)
+                            h.wt_uni_fallbacks += 1
+                        } else {
+                            h.wt_viewers[i].needs_keyframe = true
+                            h.force_idr = true
+                        }
+                    } else if sent_count < shard_count {
+                        h.wt_viewers[i].needs_keyframe = true
+                        h.force_idr = true
+                    }
+                }
+                .None => {
+                    if wt.open_uni_stream(conn, sess) is .Some(uid) {
+                        let _ = wt.send_stream(conn, uid, pkt.wire_06.view_of(), true)
+                        h.wt_uni_fallbacks += 1
+                    } else {
+                        h.wt_viewers[i].needs_keyframe = true
+                        h.force_idr = true
+                    }
+                }
+            }
+        }
+        put_wt_server(mut wt_opt, move wt)
+    }
+}
+
+pub fn SessionHub.broadcast_aux_binary(
+    h: SessionHub,
+    pkt: [u8],
+    mut tcp: rhage.ws_server.tcp_server.TcpServer,
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+) needs { std.sys.Net, std.sys.Poll, rhage_webtransport.UdpBatchSys } {
+    for v in h.ws_viewers {
+        if !v.paused {
+            let _ = tcp.send_ws_binary(v.fd, pkt)
+        }
+    }
+    let taken_wt = std.mem.replace(mut wt_opt, .None)
+    if move taken_wt is .Some(wt) {
+        for v in h.wt_viewers {
+            if !v.paused {
+                if pkt.len() <= rhage_webtransport.WT_FEC_DATAGRAM_BYTES {
+                    let _ = wt.send_datagram(v.conn, v.session, pkt)
+                } else if wt.open_uni_stream(v.conn, v.session) is .Some(uid) {
+                    let _ = wt.send_stream(v.conn, uid, pkt, true)
+                }
+            }
+        }
+        put_wt_server(mut wt_opt, move wt)
+    }
+}

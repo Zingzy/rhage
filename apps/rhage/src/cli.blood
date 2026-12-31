@@ -1,0 +1,337 @@
+namespace rhage
+
+pub const RHAGE_VERSION: str = "0.1.0"
+pub const DEFAULT_HTTP_PORT: u16 = 8080
+pub const DEFAULT_WT_PORT: u16 = 8443
+pub const DEFAULT_WIDTH: i32 = 1280
+pub const DEFAULT_HEIGHT: i32 = 720
+pub const DEFAULT_FPS: i32 = 60
+pub const DEFAULT_BITRATE_KBPS: i32 = 8000
+
+pub struct ServeConfig {
+    pub listen_host: str = "0.0.0.0"
+    pub port: u16 = DEFAULT_HTTP_PORT
+    pub wt_enabled: bool = true
+    pub wt_port: u16 = DEFAULT_WT_PORT
+    pub wt_host: str = "localhost"
+    pub token: str = ""
+    pub auto_token: bool = false
+    pub demo: bool = false
+    pub demo_audio: bool = false
+    pub display: str = ":99"
+    pub width: i32 = DEFAULT_WIDTH
+    pub height: i32 = DEFAULT_HEIGHT
+    pub fps: i32 = DEFAULT_FPS
+    pub bitrate_kbps: i32 = DEFAULT_BITRATE_KBPS
+    pub codec: str = "auto"
+    pub chroma: str = "444"
+    pub allow_input: bool = false
+    pub hide_remote_cursor: bool = false
+    pub adaptive_fec: bool = true
+    pub fec_loss: f64 = 0.05
+    pub cert_out: str = ""
+    pub encoder: str = "auto"
+    pub capture: str = "auto"
+}
+
+pub struct DoctorConfig {
+    pub display: str = ":99"
+    pub wt_port: u16 = DEFAULT_WT_PORT
+}
+
+pub enum CliCommand {
+    Serve(ServeConfig)
+    Doctor(DoctorConfig)
+    Version
+    Help
+}
+
+priv fn env_first(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if std.sys.Env.var(legacy) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    .None
+}
+
+priv fn parse_u16_or(raw: str, fallback: u16) -> u16 {
+    let v = std.num.parse_u64(raw.trim()) catch { _ => return fallback }
+    if v > 65535 { fallback } else { v.to_u16() }
+}
+
+priv fn parse_i32_or(raw: str, fallback: i32) -> i32 {
+    let v = std.num.parse_i64(raw.trim()) catch { _ => return fallback }
+    v.to_i32()
+}
+
+priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
+    std.num.parse_f64(raw.trim()) catch { _ => fallback }
+}
+
+priv fn parse_bool_val(raw: str, fallback: bool) -> bool {
+    let lc = std.text.ascii_lower_str(raw.trim())
+    match lc {
+        "1" | "true" | "yes" | "on" => true
+        "0" | "false" | "no" | "off" => false
+        _ => fallback
+    }
+}
+
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    try {
+        let p = arg.split_once("=")?
+        (p.before, .Some(p.after))
+    } catch {
+        std.NotFound { .. } => (arg.clone(), .None)
+    }
+}
+
+priv fn parse_listen_into(raw: str, mut cfg: ServeConfig) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return }
+    let maybe_pair: Option<std.text.Pair> = try {
+        .Some(trimmed.rsplit_once(":")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match maybe_pair {
+        .Some(p) => {
+            let h = p.before.trim()
+            if !h.is_empty() {
+                cfg.listen_host = h
+            }
+            cfg.port = parse_u16_or(p.after, cfg.port)
+        }
+        .None => {
+            cfg.port = parse_u16_or(trimmed, cfg.port)
+        }
+    }
+}
+
+pub fn parse_ipv4_host(host: str) -> Option<std.sys.Ipv4Addr> {
+    let h = host.trim()
+    if h.is_empty() || h == "0.0.0.0" || h == "*" || h == "::" || h == "[::]" {
+        return .Some(std.sys.Ipv4Addr { addr: 0u32 })
+    }
+    if h == "localhost" || h == "127.0.0.1" {
+        return .Some(std.sys.Ipv4Addr.LOCALHOST)
+    }
+    let parts = h.split(".")
+    if parts.len() == 4 {
+        let a = parse_u16_or(parts[0], 999)
+        let b = parse_u16_or(parts[1], 999)
+        let c = parse_u16_or(parts[2], 999)
+        let d = parse_u16_or(parts[3], 999)
+        if a <= 255 && b <= 255 && c <= 255 && d <= 255 {
+            return .Some(std.sys.Ipv4Addr.from_octets([a.to_u8(), b.to_u8(), c.to_u8(), d.to_u8()]))
+        }
+    }
+    .None
+}
+
+priv fn take_flag_val(args: [str], eq_val: Option<str>, idx: u64) -> (str, u64) {
+    match eq_val {
+        .Some(v) => (v.clone(), idx + 1)
+        .None => {
+            if idx + 1 < args.len() {
+                (args[idx + 1].clone(), idx + 2)
+            } else {
+                ("", idx + 1)
+            }
+        }
+    }
+}
+
+priv fn apply_token_value(raw: str, mut cfg: ServeConfig) {
+    let v = raw.trim()
+    if std.text.eq_ignore_ascii_case(v, "auto") {
+        cfg.auto_token = true
+        cfg.token = ""
+    } else {
+        cfg.auto_token = false
+        cfg.token = v
+    }
+}
+
+pub fn help_text() -> str {
+    "rhage $RHAGE_VERSION - single-binary pure-Blood 4:4:4 remote desktop server\n\nUsage:\n  rhage serve [flags]\n  rhage doctor [flags]\n  rhage version\n\nServe flags:\n  --listen <host:port>      HTTP/WS bind address (default 0.0.0.0:8080)\n  --port <port>             HTTP/WS port (env RHAGE_PORT)\n  --wt-port <port>          WebTransport UDP port (default 8443, env RHAGE_WT_PORT)\n  --wt-host <host>          Hostname advertised in /wt-cert-hash (default localhost)\n  --no-wt                   Disable HTTP/3 WebTransport UDP listener\n  --token <secret|auto>     Auth token (env RHAGE_TOKEN; 'auto' generates 192-bit token)\n  --no-auth                 Disable token authentication\n  --demo                    Headless synthetic capture (no display/TCC required)\n  --demo-audio              Stream synthetic 440Hz Opus/PCM16 audio (0x04)\n  --display <disp>          X11 display on Linux (default :99 or $$DISPLAY)\n  --width <px>              Capture width (default 1280)\n  --height <px>             Capture height (default 720)\n  --fps <n>                 Target FPS (default 60, up to 120)\n  --bitrate <kbps>          Target video bitrate in kbps (default 8000)\n  --codec <auto|hevc|h264>  Preferred video codec (default auto)\n  --chroma <444|420>        Chroma subsampling (default 444)\n  --allow-input[=bool]      Allow mouse/keyboard/scroll injection (false on macOS)\n  --hide-remote-cursor      Hide remote OS cursor in captured stream\n  --adaptive-fec[=bool]     Enable adaptive Cauchy FEC over WebTransport\n  --fec-loss <0..0.5>       Minimum FEC loss budget floor (default 0.05)\n  --cert-out <path>         Write ephemeral 13d P-256 leaf PEM to file\n  --encoder <auto|nvenc|vaapi|x264>  Linux encoder preference\n  --capture <auto|pipewire|x11>      Linux capture preference\n"
+}
+
+pub fn parse_cli(args: [str], is_macos_host: bool) -> CliCommand needs { std.sys.Env } {
+    let start: u64 = 0
+    let mode: str = "serve"
+    if args.len() > 0 {
+        match args[0] {
+            "serve" => {
+                mode = "serve"
+                start = 1
+            }
+            "doctor" => {
+                mode = "doctor"
+                start = 1
+            }
+            "version" | "--version" | "-v" => return .Version
+            "help" | "--help" | "-h" => return .Help
+            _ => ()
+        }
+    }
+
+    let default_disp = std.sys.Env.var("DISPLAY") ?? ":99"
+    let cfg = ServeConfig {
+        display: if default_disp.trim().is_empty() { ":99" } else { default_disp.trim() }
+        allow_input: !is_macos_host
+    }
+
+    if env_first("RHAGE_PORT", "PULSE_PORT") is .Some(p) {
+        cfg.port = parse_u16_or(p, cfg.port)
+    }
+    if env_first("RHAGE_WT_PORT", "PULSE_WT_PORT") is .Some(wp) {
+        cfg.wt_port = parse_u16_or(wp, cfg.wt_port)
+        if cfg.wt_port == 0 { cfg.wt_enabled = false }
+    }
+    if env_first("RHAGE_TOKEN", "PULSE_TOKEN") is .Some(tok) {
+        apply_token_value(tok, mut cfg)
+    }
+
+    let i: u64 = start
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, eq_val) = split_flag_eq(raw)
+
+        match flag {
+            "--help" | "-h" => return .Help
+            "--version" | "-v" => return .Version
+            "--listen" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                parse_listen_into(v, mut cfg)
+                i = next_i
+            }
+            "--port" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                cfg.port = parse_u16_or(v, cfg.port)
+                i = next_i
+            }
+            "--wt-port" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                cfg.wt_port = parse_u16_or(v, cfg.wt_port)
+                if cfg.wt_port == 0 { cfg.wt_enabled = false } else { cfg.wt_enabled = true }
+                i = next_i
+            }
+            "--wt-host" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                if !v.trim().is_empty() { cfg.wt_host = v.trim() }
+                i = next_i
+            }
+            "--no-wt" => {
+                cfg.wt_enabled = false
+                i += 1
+            }
+            "--token" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                apply_token_value(v, mut cfg)
+                i = next_i
+            }
+            "--no-auth" => {
+                cfg.token = ""
+                cfg.auto_token = false
+                i += 1
+            }
+            "--demo" => {
+                cfg.demo = match eq_val { .Some(v) => parse_bool_val(v, true), .None => true }
+                i += 1
+            }
+            "--demo-audio" => {
+                cfg.demo_audio = match eq_val { .Some(v) => parse_bool_val(v, true), .None => true }
+                i += 1
+            }
+            "--display" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                if !v.trim().is_empty() { cfg.display = v.trim() }
+                i = next_i
+            }
+            "--width" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                let w = parse_i32_or(v, cfg.width)
+                if w >= 320 && w <= 3840 { cfg.width = w & -2 }
+                i = next_i
+            }
+            "--height" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                let h = parse_i32_or(v, cfg.height)
+                if h >= 240 && h <= 2160 { cfg.height = h & -2 }
+                i = next_i
+            }
+            "--fps" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                let f = parse_i32_or(v, cfg.fps)
+                if f >= 1 && f <= 240 { cfg.fps = f }
+                i = next_i
+            }
+            "--bitrate" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                let br = parse_i32_or(v, cfg.bitrate_kbps)
+                if br >= 500 && br <= 100000 { cfg.bitrate_kbps = br }
+                i = next_i
+            }
+            "--codec" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                if !v.trim().is_empty() { cfg.codec = std.text.ascii_lower_str(v.trim()) }
+                i = next_i
+            }
+            "--chroma" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                if v.trim() == "420" || v.trim() == "444" { cfg.chroma = v.trim() }
+                i = next_i
+            }
+            "--allow-input" => {
+                cfg.allow_input = match eq_val { .Some(v) => parse_bool_val(v, true), .None => true }
+                i += 1
+            }
+            "--no-input" => {
+                cfg.allow_input = false
+                i += 1
+            }
+            "--hide-remote-cursor" => {
+                cfg.hide_remote_cursor = match eq_val { .Some(v) => parse_bool_val(v, true), .None => true }
+                i += 1
+            }
+            "--adaptive-fec" => {
+                cfg.adaptive_fec = match eq_val { .Some(v) => parse_bool_val(v, true), .None => true }
+                i += 1
+            }
+            "--fec-loss" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                let fl = parse_f64_or(v, cfg.fec_loss)
+                if fl >= 0.0 && fl <= 0.5 { cfg.fec_loss = fl }
+                i = next_i
+            }
+            "--cert-out" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                cfg.cert_out = v.trim()
+                i = next_i
+            }
+            "--encoder" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                if !v.trim().is_empty() { cfg.encoder = v.trim() }
+                i = next_i
+            }
+            "--capture" => {
+                let (v, next_i) = take_flag_val(args, eq_val, i)
+                if !v.trim().is_empty() { cfg.capture = v.trim() }
+                i = next_i
+            }
+            _ => {
+                i += 1
+            }
+        }
+    }
+
+    if mode == "doctor" {
+        return .Doctor(DoctorConfig { display: cfg.display, wt_port: cfg.wt_port })
+    }
+    .Serve(cfg)
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "rhage"
+    version: "0.1.0"
+    src: "src"
+    entry: "rhage.main"
+    caps: [.Fs, .Net, .Process, .Env, .Clock, .Random, .Stdio]
+    deps: [
+        Dep { name: "rhage_proto", source: .Path { path: "../../packages/proto" }, caps: [] }
+        Dep { name: "rhage_fec", source: .Path { path: "../../packages/fec" }, caps: [], allow_ffi: true }
+        Dep { name: "rhage_flow", source: .Path { path: "../../packages/flow" }, caps: [] }
+        Dep { name: "rhage_ws_server", source: .Path { path: "../../packages/ws_server" }, caps: [.Net, .Random, .Clock, .Env, .Stdio] }
+        Dep { name: "rhage_webtransport", source: .Path { path: "../../packages/webtransport" }, caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "rhage_capture_macos", source: .Path { path: "../../packages/capture_macos" }, caps: [.Fs, .Net, .Process, .Env, .Clock], allow_ffi: true }
+        Dep { name: "rhage_capture_linux", source: .Path { path: "../../packages/capture_linux" }, caps: [.Fs, .Net, .Process, .Env, .Clock], allow_ffi: true }
+    ]
+}

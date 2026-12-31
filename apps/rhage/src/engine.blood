@@ -1,0 +1,895 @@
+namespace rhage
+
+pub struct StreamProfile {
+    pub codec: str
+    pub profile: str
+    pub chroma: str
+    pub width: i32
+    pub height: i32
+    pub fps: i32
+    pub audio: bool
+    pub allow_input: bool
+    pub backend: str
+}
+
+pub struct EncodedVideoPacket {
+    pub wire_06: Vec<u8>
+    pub epoch: u32
+    pub frame_id: u32
+    pub is_keyframe: bool
+    pub is_444: bool
+    pub grab_conv_us: u32
+    pub enc_us: u32
+}
+
+pub enum InputAction {
+    MouseMove { x: f64, y: f64 }
+    MouseButton { button: u8, down: bool, x: f64, y: f64 }
+    ScrollLines { dx: f64, dy: f64 }
+    ScrollPixels { has_pos: bool, x: f64, y: f64, dx: f64, dy: f64 }
+    Key { keysym: u32, down: bool }
+    Paste { text: str }
+    Release
+}
+
+pub struct EngineError {
+    pub message: str
+}
+
+priv linear struct MacBackend {
+    demo: Option<rhage.capture_macos.DemoCapture>
+    sck: Option<rhage.capture_macos.SckCapture>
+    scaler: Option<rhage.capture_macos.MetalScaler>
+    encoder: rhage.capture_macos.VideoEncoder
+    input: rhage.capture_macos.GuardedInput
+    opus: Option<rhage.capture_macos.OpusEncoder>
+    cursor_dedup: rhage.capture_macos.CursorDeduplicator
+    codec: rhage.capture_macos.Codec
+    chroma: rhage.capture_macos.Chroma
+    demo_mode: bool
+    demo_cursor_sent: bool
+    hide_remote_cursor: bool
+    capture_audio: bool
+    width: i32
+    height: i32
+    fps: i32
+    bitrate_kbps: i32
+}
+
+priv linear struct LinuxBackend {
+    v8: rhage_capture_linux.V8CaptureEngine
+    input: Option<rhage_capture_linux.LinuxInputInjector>
+    opus: Option<rhage_capture_linux.DynamicOpusEncoder>
+    demo_bgrx: Vec<u8>
+    demo_mode: bool
+    width: i32
+    height: i32
+    fps: i32
+    bitrate_kbps: i32
+    chroma_444: bool
+}
+
+priv linear enum HostInner {
+    Empty
+    Mac(MacBackend)
+    Linux(LinuxBackend)
+}
+
+pub linear struct HostEngine {
+    priv cfg: ServeConfig
+    priv inner: HostInner
+    pub started: bool
+    pub epoch: u32
+    pub frame_id: u32
+    pub audio_seq: u32
+    pub audio_phase: f64
+    pub demo_audio: bool
+    pub allow_input: bool
+    pub last_enc_us: u32
+    pub last_grab_us: u32
+    pub frames_encoded: u64
+    pub audio_packets: u64
+    pub last_cursor_pkt: Option<Vec<u8>>
+}
+
+priv fn drop_inner(move inner: HostInner) needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative } {
+    match move inner {
+        .Empty => ()
+        .Mac(m) => {
+            let MacBackend { demo, sck, scaler, encoder, input, opus, .. } = move m
+            if move demo is .Some(d) { d.close() }
+            if move sck is .Some(s) { s.stop(); s.close() }
+            if move scaler is .Some(sc) { sc.close() }
+            encoder.close()
+            input.close()
+            if move opus is .Some(o) { o.close() }
+        }
+        .Linux(l) => {
+            let LinuxBackend { v8, input, opus, .. } = move l
+            v8.close()
+            if move input is .Some(inp) { inp.close() }
+            if move opus is .Some(o) { o.close() }
+        }
+    }
+}
+
+priv fn put_inner(mut slot: HostInner, move val: HostInner) needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative } {
+    let old = std.mem.replace(mut slot, move val)
+    drop_inner(move old)
+}
+
+priv fn put_mac_demo(mut slot: Option<rhage.capture_macos.DemoCapture>, move val: rhage.capture_macos.DemoCapture) needs { rhage.capture_macos.CaptureNative } {
+    let old = std.mem.replace(mut slot, .Some(move val))
+    if move old is .Some(d) { d.close() }
+}
+
+priv fn put_mac_sck(mut slot: Option<rhage.capture_macos.SckCapture>, move val: Option<rhage.capture_macos.SckCapture>) needs { rhage.capture_macos.CaptureNative } {
+    let old = std.mem.replace(mut slot, move val)
+    if move old is .Some(s) { s.stop(); s.close() }
+}
+
+priv fn put_mac_scaler(mut slot: Option<rhage.capture_macos.MetalScaler>, move val: Option<rhage.capture_macos.MetalScaler>) needs { rhage.capture_macos.CaptureNative } {
+    let old = std.mem.replace(mut slot, move val)
+    if move old is .Some(sc) { sc.close() }
+}
+
+priv fn put_linux_opus(mut slot: Option<rhage_capture_linux.DynamicOpusEncoder>, move val: rhage_capture_linux.DynamicOpusEncoder) needs { rhage_capture_linux.LinuxNative } {
+    let old = std.mem.replace(mut slot, .Some(move val))
+    if move old is .Some(o) { o.close() }
+}
+
+priv fn put_linux_input(mut slot: Option<rhage_capture_linux.LinuxInputInjector>, move val: rhage_capture_linux.LinuxInputInjector) needs { rhage_capture_linux.LinuxNative } {
+    let old = std.mem.replace(mut slot, .Some(move val))
+    if move old is .Some(inp) { inp.close() }
+}
+
+priv fn pick_macos_codec_chroma(cfg: ServeConfig) -> (rhage.capture_macos.Codec, rhage.capture_macos.Chroma) needs { rhage.capture_macos.CaptureNative } {
+    let want_444 = cfg.chroma != "420"
+    if cfg.codec == "h264" {
+        return (.H264, .Yuv420)
+    }
+    if cfg.codec == "hevc" {
+        if want_444 && rhage.capture_macos.probe_chroma444(.Hevc).supports_true_444() {
+            return (.Hevc, .Yuv444)
+        }
+        return (.Hevc, .Yuv420)
+    }
+    if want_444 && rhage.capture_macos.probe_chroma444(.Hevc).supports_true_444() {
+        return (.Hevc, .Yuv444)
+    }
+    (.H264, .Yuv420)
+}
+
+priv fn open_macos_backend(cfg: ServeConfig) -> MacBackend needs { rhage.capture_macos.CaptureNative } fails { EngineError } {
+    let (codec, chroma) = pick_macos_codec_chroma(cfg)
+    let enc_cfg = rhage.capture_macos.EncoderConfig {
+        width: cfg.width
+        height: cfg.height
+        fps: cfg.fps
+        codec: codec
+        chroma: chroma
+        bitrate_kbps: cfg.bitrate_kbps
+        max_bitrate_kbps: (cfg.bitrate_kbps * 3) / 2
+        low_latency: true
+    }
+    let enc = rhage.capture_macos.VideoEncoder.open(enc_cfg) catch {
+        rhage.capture_macos.EncoderError { message, .. } => fail EngineError { message }
+    }
+
+    let initial_demo = cfg.demo || !rhage.capture_macos.preflight_screen_capture()
+    let (demo_opt, sck_opt, use_demo): (Option<rhage.capture_macos.DemoCapture>, Option<rhage.capture_macos.SckCapture>, bool) = if initial_demo {
+        let d = rhage.capture_macos.DemoCapture.open_for_chroma(cfg.width, cfg.height, cfg.fps, chroma) catch {
+            rhage.capture_macos.CaptureError { message, .. } => {
+                enc.close()
+                fail EngineError { message }
+            }
+        }
+        (.Some(move d), .None, true)
+    } else {
+        let sck = rhage.capture_macos.SckCapture.open(rhage.capture_macos.SckCaptureOptions {
+            width: cfg.width
+            height: cfg.height
+            fps: cfg.fps
+            chroma: chroma
+            capture_audio: cfg.demo_audio
+            hide_remote_cursor: cfg.hide_remote_cursor
+        }) catch {
+            rhage.capture_macos.CaptureError { message, .. } => {
+                enc.close()
+                fail EngineError { message }
+            }
+        }
+        let started = try {
+            sck.start()?
+            true
+        } catch {
+            rhage.capture_macos.CaptureError { .. } => false
+        }
+        if !started {
+            sck.close()
+            let d = rhage.capture_macos.DemoCapture.open_for_chroma(cfg.width, cfg.height, cfg.fps, chroma) catch {
+                rhage.capture_macos.CaptureError { message, .. } => {
+                    enc.close()
+                    fail EngineError { message }
+                }
+            }
+            (.Some(move d), .None, true)
+        } else {
+            (.None, .Some(move sck), false)
+        }
+    }
+
+    let scaler_opt: Option<rhage.capture_macos.MetalScaler> = if !use_demo && (chroma is .Yuv444) {
+        try { .Some(rhage.capture_macos.MetalScaler.open(cfg.width, cfg.height, .Yuv444)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+
+    let cg_inp: Option<rhage.capture_macos.CgInput> = if cfg.allow_input { rhage.capture_macos.CgInput.open() } else { .None }
+    let guarded = rhage.capture_macos.GuardedInput.new(cfg.allow_input, move cg_inp)
+    let opus_opt: Option<rhage.capture_macos.OpusEncoder> = if cfg.demo_audio && rhage.capture_macos.opus_available() {
+        try { .Some(rhage.capture_macos.OpusEncoder.open(48000, 2, 96000)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+
+    MacBackend {
+        demo: demo_opt
+        sck: sck_opt
+        scaler: scaler_opt
+        encoder: enc
+        input: guarded
+        opus: opus_opt
+        cursor_dedup: rhage.capture_macos.CursorDeduplicator.new()
+        codec: codec
+        chroma: chroma
+        demo_mode: use_demo
+        demo_cursor_sent: false
+        hide_remote_cursor: cfg.hide_remote_cursor
+        capture_audio: cfg.demo_audio
+        width: cfg.width
+        height: cfg.height
+        fps: cfg.fps
+        bitrate_kbps: cfg.bitrate_kbps
+    }
+}
+
+priv fn open_linux_backend(cfg: ServeConfig) -> LinuxBackend needs { rhage_capture_linux.LinuxNative } fails { EngineError } {
+    let want_444 = cfg.chroma != "420"
+    let v8_cfg = rhage_capture_linux.V8EngineConfig {
+        display: cfg.display.clone()
+        width: cfg.width
+        height: cfg.height
+        fps: cfg.fps
+        preset: rhage_capture_linux.DEFAULT_PRESET
+        base_crf: rhage_capture_linux.DEFAULT_BASE_CRF
+        max_kbps: cfg.bitrate_kbps
+        intra_refresh: true
+        chroma_444: want_444
+    }
+    let use_demo = cfg.demo
+    let v8 = if use_demo {
+        rhage_capture_linux.open_v8_engine_headless(v8_cfg) catch {
+            err => fail EngineError { message: "linux headless v8 open failed: $err" }
+        }
+    } else {
+        rhage_capture_linux.open_v8_engine(v8_cfg) catch {
+            _ => {
+                use_demo = true
+                rhage_capture_linux.open_v8_engine_headless(v8_cfg) catch {
+                    err2 => fail EngineError { message: "linux v8 open failed: $err2" }
+                }
+            }
+        }
+    }
+    let eff_w = v8.width()
+    let eff_h = v8.height()
+    let inp_opt: Option<rhage_capture_linux.LinuxInputInjector> = if cfg.allow_input && !use_demo {
+        try { .Some(rhage_capture_linux.open_input_injector(cfg.display, eff_w, eff_h)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    let opus_opt: Option<rhage_capture_linux.DynamicOpusEncoder> = if cfg.demo_audio {
+        try { .Some(rhage_capture_linux.try_open_opus_encoder(48000u32, 2u8, 96000)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    let bgrx_len = if use_demo && eff_w > 0 && eff_h > 0 {
+        eff_w.to_u64() * eff_h.to_u64() * 4
+    } else {
+        0
+    }
+    LinuxBackend {
+        v8: v8
+        input: inp_opt
+        opus: opus_opt
+        demo_bgrx: Vec.filled(bgrx_len, 24u8)
+        demo_mode: use_demo
+        width: eff_w
+        height: eff_h
+        fps: cfg.fps
+        bitrate_kbps: cfg.bitrate_kbps
+        chroma_444: want_444
+    }
+}
+
+pub fn HostEngine.new_lazy(cfg: ServeConfig) -> HostEngine {
+    HostEngine {
+        cfg: cfg.clone()
+        inner: .Empty
+        started: false
+        epoch: 1
+        frame_id: 0
+        audio_seq: 0
+        audio_phase: 0.0
+        demo_audio: cfg.demo_audio
+        allow_input: cfg.allow_input
+        last_enc_us: 0
+        last_grab_us: 0
+        frames_encoded: 0
+        audio_packets: 0
+        last_cursor_pkt: .None
+    }
+}
+
+pub fn HostEngine.ensure_started(
+    mut e: HostEngine,
+) -> bool needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative, std.sys.Stdio } {
+    if e.started { return true }
+    let opened: Option<HostInner> = if rhage.capture_macos.is_macos() {
+        try {
+            .Some(.Mac(open_macos_backend(e.cfg)?))
+        } catch {
+            EngineError { message } => {
+                std.sys.Stdio.eprintln("rhage: macOS capture/encoder init failed: $message")
+                .None
+            }
+        }
+    } else {
+        try {
+            .Some(.Linux(open_linux_backend(e.cfg)?))
+        } catch {
+            EngineError { message } => {
+                std.sys.Stdio.eprintln("rhage: Linux capture/encoder init failed: $message")
+                .None
+            }
+        }
+    }
+    match move opened {
+        .Some(inner) => {
+            put_inner(mut e.inner, move inner)
+            e.started = true
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn HostEngine.profile(e: HostEngine) -> StreamProfile {
+    match e.inner {
+        .Empty => {
+            let is_mac = rhage.capture_macos.is_macos()
+            let fc: rhage_proto.FrameCodec = if e.cfg.codec == "h264" || !is_mac { .H264 } else { .Hevc }
+            let cm: rhage_proto.ChromaMode = if e.cfg.chroma == "420" || (is_mac && e.cfg.codec == "h264") { .Mode420 } else { .Mode444 }
+            let ci = rhage_proto.codec_info_for_stream(fc, cm, e.cfg.width, e.cfg.height, e.cfg.fps)
+            let ch = if cm is .Mode444 { "444" } else { "420" }
+            let bk = if is_mac {
+                if e.cfg.demo { "macos-demo-vt" } else { "macos-sck-vt" }
+            } else {
+                if e.cfg.demo { "linux-headless-x264" } else { "linux-x11-x264" }
+            }
+            StreamProfile {
+                codec: ci.codec
+                profile: ci.profile
+                chroma: ch
+                width: e.cfg.width
+                height: e.cfg.height
+                fps: e.cfg.fps
+                audio: e.demo_audio
+                allow_input: e.allow_input
+                backend: bk
+            }
+        }
+        .Mac(m) => {
+            let fc: rhage_proto.FrameCodec = if m.codec is .Hevc { .Hevc } else { .H264 }
+            let cm: rhage_proto.ChromaMode = if m.chroma is .Yuv444 { .Mode444 } else { .Mode420 }
+            let ci = rhage_proto.codec_info_for_stream(fc, cm, m.width, m.height, m.fps)
+            let ch = if m.chroma is .Yuv444 { "444" } else { "420" }
+            let bk = if m.demo_mode { "macos-demo-vt" } else { "macos-sck-vt" }
+            StreamProfile {
+                codec: ci.codec
+                profile: ci.profile
+                chroma: ch
+                width: m.width
+                height: m.height
+                fps: m.fps
+                audio: e.demo_audio
+                allow_input: e.allow_input
+                backend: bk
+            }
+        }
+        .Linux(l) => {
+            let cm: rhage_proto.ChromaMode = if l.chroma_444 { .Mode444 } else { .Mode420 }
+            let ci = rhage_proto.codec_info_for_stream(.H264, cm, l.width, l.height, l.fps)
+            let prof = if l.chroma_444 { rhage_capture_linux.PROFILE_HIGH_444 } else { rhage_capture_linux.PROFILE_HIGH_420 }
+            let ch = if l.chroma_444 { "444" } else { "420" }
+            StreamProfile {
+                codec: ci.codec
+                profile: prof
+                chroma: ch
+                width: l.width
+                height: l.height
+                fps: l.fps
+                audio: e.demo_audio
+                allow_input: e.allow_input
+                backend: if l.demo_mode { "linux-headless-x264" } else { "linux-x11-x264" }
+            }
+        }
+    }
+}
+
+pub fn HostEngine.negotiate_caps(
+    mut e: HostEngine,
+    hevc_444: Option<bool>,
+    h264_444: Option<bool>,
+) -> bool needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative, std.sys.Stdio } {
+    if !e.ensure_started() { return false }
+    let taken = std.mem.replace(mut e.inner, .Empty)
+    match move taken {
+        .Empty => false
+        .Mac(m) => {
+            let need_fallback = match (m.codec, m.chroma, hevc_444) {
+                (.Hevc, .Yuv444, .Some(false)) => true
+                _ => false
+            }
+            if !need_fallback {
+                put_inner(mut e.inner, .Mac(move m))
+                return false
+            }
+            let new_cfg = rhage.capture_macos.EncoderConfig {
+                width: m.width
+                height: m.height
+                fps: m.fps
+                codec: .H264
+                chroma: .Yuv420
+                bitrate_kbps: m.bitrate_kbps
+                max_bitrate_kbps: (m.bitrate_kbps * 3) / 2
+                low_latency: true
+            }
+            let new_enc_res: Option<rhage.capture_macos.VideoEncoder> = try {
+                .Some(rhage.capture_macos.VideoEncoder.open(new_cfg)?)
+            } catch {
+                _ => .None
+            }
+            let .Some(new_enc) = move new_enc_res else {
+                put_inner(mut e.inner, .Mac(move m))
+                return false
+            }
+            let old_enc = std.mem.replace(mut m.encoder, move new_enc)
+            old_enc.close()
+            m.codec = .H264
+            m.chroma = .Yuv420
+            put_mac_scaler(mut m.scaler, .None)
+            if m.demo_mode {
+                let new_demo_res: Option<rhage.capture_macos.DemoCapture> = try {
+                    .Some(rhage.capture_macos.DemoCapture.open_for_chroma(m.width, m.height, m.fps, .Yuv420)?)
+                } catch {
+                    _ => .None
+                }
+                if move new_demo_res is .Some(new_demo) {
+                    put_mac_demo(mut m.demo, move new_demo)
+                }
+            } else {
+                let new_sck_res: Option<rhage.capture_macos.SckCapture> = try {
+                    let s = rhage.capture_macos.SckCapture.open(rhage.capture_macos.SckCaptureOptions {
+                        width: m.width
+                        height: m.height
+                        fps: m.fps
+                        chroma: .Yuv420
+                        capture_audio: m.capture_audio
+                        hide_remote_cursor: m.hide_remote_cursor
+                    })?
+                    let ok = try { s.start()?; true } catch { _ => false }
+                    if ok {
+                        .Some(move s)
+                    } else {
+                        s.close()
+                        .None
+                    }
+                } catch {
+                    _ => .None
+                }
+                if move new_sck_res is .Some(new_sck) {
+                    put_mac_sck(mut m.sck, .Some(move new_sck))
+                }
+            }
+            put_inner(mut e.inner, .Mac(move m))
+            e.epoch += 1
+            e.frame_id = 0
+            true
+        }
+        .Linux(l) => {
+            let changed = false
+            if l.chroma_444 && (h264_444 is .Some(false)) {
+                let ok = try { l.v8.set_chroma_444(false)?; true } catch { _ => false }
+                if ok {
+                    l.chroma_444 = false
+                    e.epoch += 1
+                    e.frame_id = 0
+                    changed = true
+                }
+            }
+            put_inner(mut e.inner, .Linux(move l))
+            changed
+        }
+    }
+}
+
+priv fn paint_linux_demo_bar(mut bgrx: [u8], w: i32, h: i32, frame_idx: u64) {
+    if w <= 0 || h <= 0 { return }
+    let stride = w.to_u64() * 4
+    let bar_x = ((frame_idx * 17) % w.to_u64()).to_i32()
+    let max_y = if h < 64 { h } else { 64 }
+    for y in 0..max_y {
+        let row = y.to_u64() * stride
+        for dx in 0..32 {
+            let x = (bar_x + dx.to_i32()) % w
+            let off = row + x.to_u64() * 4
+            if off + 3 < bgrx.len() {
+                bgrx[off] = 0xEEu8
+                bgrx[off + 1] = 0x33u8
+                bgrx[off + 2] = 0xEEu8
+                bgrx[off + 3] = 0xFFu8
+            }
+        }
+    }
+}
+
+pub fn HostEngine.capture_frame(
+    mut e: HostEngine,
+    wall_unix_us: u64,
+    force_idr: bool,
+) -> Option<EncodedVideoPacket> needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative, std.sys.Stdio } {
+    if !e.ensure_started() { return .None }
+    let taken = std.mem.replace(mut e.inner, .Empty)
+    match move taken {
+        .Empty => .None
+        .Mac(m) => {
+            let demo_opt = std.mem.replace(mut m.demo, .None)
+            let maybe_pb: Option<rhage.capture_macos.PixelBuffer> = match move demo_opt {
+                .Some(d) => {
+                    let res: Option<rhage.capture_macos.PixelBuffer> = try { .Some(d.next_frame(wall_unix_us)?) } catch { _ => .None }
+                    put_mac_demo(mut m.demo, move d)
+                    res
+                }
+                .None => {
+                    if m.sck is .Some(sck) {
+                        try { sck.wait_frame(0)? } catch { _ => .None }
+                    } else {
+                        .None
+                    }
+                }
+            }
+            let out: Option<EncodedVideoPacket> = match move maybe_pb {
+                .None => .None
+                .Some(pb) => {
+                    let grab_us = pb.grab_us + pb.gpu_us
+                    let width = pb.width.to_u16()
+                    let height = pb.height.to_u16()
+                    let need_444_csc = !m.demo_mode && (m.chroma is .Yuv444) && !pb.is_444f()
+                    let enc_res: Option<rhage.capture_macos.EncodedFrame> = if need_444_csc {
+                        if m.scaler is .Some(sc) {
+                            let converted: Option<(rhage.capture_macos.RawPixelBuffer, u32)> = try {
+                                .Some(sc.convert_raw(pb.handle())?)
+                            } catch {
+                                _ => .None
+                            }
+                            match converted {
+                                .Some((raw444, csc_us)) => {
+                                    grab_us += csc_us
+                                    let pb444 = rhage.capture_macos.PixelBuffer.from_raw(raw444, pb.width, pb.height, grab_us, csc_us)
+                                    let r = try {
+                                        m.encoder.encode_pixel_buffer(pb444.handle(), wall_unix_us, force_idr)?
+                                    } catch {
+                                        _ => .None
+                                    }
+                                    pb444.release()
+                                    r
+                                }
+                                .None => {
+                                    try { m.encoder.encode_pixel_buffer(pb.handle(), wall_unix_us, force_idr)? } catch { _ => .None }
+                                }
+                            }
+                        } else {
+                            try { m.encoder.encode_pixel_buffer(pb.handle(), wall_unix_us, force_idr)? } catch { _ => .None }
+                        }
+                    } else {
+                        try { m.encoder.encode_pixel_buffer(pb.handle(), wall_unix_us, force_idr)? } catch { _ => .None }
+                    }
+                    pb.release()
+                    match enc_res {
+                        .None => .None
+                        .Some(frame) => {
+                            e.frame_id += 1
+                            e.last_grab_us = grab_us
+                            e.last_enc_us = frame.encode_us
+                            e.frames_encoded += 1
+                            let flags: u8 = (if frame.is_keyframe { rhage_proto.FLAG_V8_IS_KEY } else { 0u8 })
+                                | (if frame.is_444 { rhage_proto.FLAG_V8_IS_444 } else { 0u8 })
+                                | (if m.codec is .Hevc { rhage_capture_linux.FLAG_V8_IS_HEVC } else { 0u8 })
+                            let hdr = rhage_proto.V8FrameHeader {
+                                magic: rhage_proto.WIRE_MAGIC_V8
+                                flags: flags
+                                width: width
+                                height: height
+                                epoch: e.epoch
+                                frame_id: e.frame_id
+                                server_pts_us: wall_unix_us
+                                grab_conv_us: grab_us
+                                enc_us: frame.encode_us
+                                crf_q4: 288u16
+                            }
+                            let pkt = rhage_proto.encode_v8_frame(hdr, frame.data.view_of())
+                            .Some(EncodedVideoPacket {
+                                wire_06: pkt
+                                epoch: e.epoch
+                                frame_id: e.frame_id
+                                is_keyframe: frame.is_keyframe
+                                is_444: frame.is_444
+                                grab_conv_us: grab_us
+                                enc_us: frame.encode_us
+                            })
+                        }
+                    }
+                }
+            }
+            put_inner(mut e.inner, .Mac(move m))
+            out
+        }
+        .Linux(l) => {
+            let empty_rects: [rhage_capture_linux.V8Rect] = []
+            let enc_opt: Option<rhage_capture_linux.EncodedFrame> = if l.demo_mode {
+                paint_linux_demo_bar(mut l.demo_bgrx, l.width, l.height, e.frames_encoded)
+                let stride = l.width.to_u64() * 4
+                try {
+                    l.v8.encode_bgrx(
+                        l.demo_bgrx.view_of(),
+                        stride,
+                        empty_rects,
+                        force_idr,
+                        rhage_capture_linux.DEFAULT_BASE_CRF,
+                        l.bitrate_kbps,
+                        false,
+                    )?
+                } catch {
+                    _ => .None
+                }
+            } else {
+                try {
+                    l.v8.encode(
+                        true,
+                        empty_rects,
+                        force_idr,
+                        rhage_capture_linux.DEFAULT_BASE_CRF,
+                        l.bitrate_kbps,
+                        false,
+                    )?
+                } catch {
+                    _ => .None
+                }
+            }
+            let out: Option<EncodedVideoPacket> = match enc_opt {
+                .None => .None
+                .Some(frame) => {
+                    e.frame_id += 1
+                    let grab_conv = frame.grab_us + frame.convert_us
+                    e.last_grab_us = grab_conv
+                    e.last_enc_us = frame.encode_us
+                    e.frames_encoded += 1
+                    let flags: u8 = (if frame.is_keyframe { rhage_proto.FLAG_V8_IS_KEY } else { 0u8 })
+                        | (if l.chroma_444 { rhage_proto.FLAG_V8_IS_444 } else { 0u8 })
+                    let crf_q4 = rhage_capture_linux.encode_crf_q4(frame.effective_crf)
+                    let hdr = rhage_proto.V8FrameHeader {
+                        magic: rhage_proto.WIRE_MAGIC_V8
+                        flags: flags
+                        width: l.width.to_u16()
+                        height: l.height.to_u16()
+                        epoch: e.epoch
+                        frame_id: e.frame_id
+                        server_pts_us: wall_unix_us
+                        grab_conv_us: grab_conv
+                        enc_us: frame.encode_us
+                        crf_q4: crf_q4
+                    }
+                    let pkt = rhage_proto.encode_v8_frame(hdr, frame.annex_b.view_of())
+                    .Some(EncodedVideoPacket {
+                        wire_06: pkt
+                        epoch: e.epoch
+                        frame_id: e.frame_id
+                        is_keyframe: frame.is_keyframe
+                        is_444: l.chroma_444
+                        grab_conv_us: grab_conv
+                        enc_us: frame.encode_us
+                    })
+                }
+            }
+            put_inner(mut e.inner, .Linux(move l))
+            out
+        }
+    }
+}
+
+priv fn synth_sine_pcm16_20ms(mut phase: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(3840)
+    let step: f64 = 2.0 * 3.141592653589793 * 440.0 / 48000.0
+    for _ in 0..960 {
+        let s = (std.f64.sin(phase) * 7000.0).to_i32().to_i16()
+        let u: u16 = if s < 0 { (s.to_i32() + 65536).to_u16() } else { s.to_u16() }
+        out.push_u16_le(u)
+        out.push_u16_le(u)
+        phase += step
+        if phase > 6.283185307179586 {
+            phase -= 6.283185307179586
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn HostEngine.next_audio_packet(
+    mut e: HostEngine,
+    wall_unix_us: u64,
+) -> Option<Vec<u8>> needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative, std.sys.Stdio } {
+    if !e.demo_audio { return .None }
+    if !e.ensure_started() { return .None }
+    let codec: u8 = rhage_proto.AUDIO_CODEC_PCM16
+    let payload: Vec<u8> = []
+    let has_pcm = false
+    let taken = std.mem.replace(mut e.inner, .Empty)
+    match move taken {
+        .Empty => ()
+        .Mac(m) => {
+            let pcm: Vec<u8> = if !m.demo_mode {
+                let sck_pcm: Option<Vec<u8>> = if m.sck is .Some(sck) {
+                    let res = try { sck.wait_audio(0)? } catch { _ => .None }
+                    match res {
+                        .Some((bytes, _)) => .Some(bytes)
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                match sck_pcm {
+                    .Some(b) => { has_pcm = true; b }
+                    .None => []
+                }
+            } else {
+                has_pcm = true
+                synth_sine_pcm16_20ms(mut e.audio_phase)
+            }
+            if has_pcm {
+                payload = pcm.clone()
+                if m.opus is .Some(op) {
+                    let encoded: Option<Vec<u8>> = try { .Some(op.encode(pcm.view_of())?) } catch { _ => .None }
+                    if encoded is .Some(pkt) {
+                        codec = rhage_proto.AUDIO_CODEC_OPUS
+                        payload = pkt
+                    }
+                }
+            }
+            put_inner(mut e.inner, .Mac(move m))
+        }
+        .Linux(l) => {
+            let pcm = synth_sine_pcm16_20ms(mut e.audio_phase)
+            has_pcm = true
+            payload = pcm.clone()
+            let taken_op = std.mem.replace(mut l.opus, .None)
+            if move taken_op is .Some(op) {
+                let encoded: Option<rhage_capture_linux.EncodedAudioPayload> = try { .Some(op.encode(pcm.view_of())?) } catch { _ => .None }
+                if encoded is .Some(ep) {
+                    codec = ep.codec
+                    payload = ep.data
+                }
+                put_linux_opus(mut l.opus, move op)
+            }
+            put_inner(mut e.inner, .Linux(move l))
+        }
+    }
+    if !has_pcm { return .None }
+    e.audio_seq += 1
+    e.audio_packets += 1
+    let hdr = rhage_proto.AudioFrameHeader {
+        magic: rhage_proto.AUDIO_WIRE_MAGIC
+        codec: codec
+        channels: 2u8
+        frame_ms: 20u8
+        sample_rate: 48000u32
+        seq: e.audio_seq
+        server_pts_us: wall_unix_us
+    }
+    try { .Some(rhage_proto.encode_audio_frame(hdr, payload.view_of())?) } catch { _ => .None }
+}
+
+pub fn HostEngine.poll_cursor(mut e: HostEngine) -> Option<Vec<u8>> needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative } {
+    if !e.started { return .None }
+    let taken = std.mem.replace(mut e.inner, .Empty)
+    let out: Option<Vec<u8>> = match move taken {
+        .Empty => .None
+        .Mac(m) => {
+            let res: Option<Vec<u8>> = if m.demo_mode {
+                if m.demo_cursor_sent {
+                    .None
+                } else {
+                    m.demo_cursor_sent = true
+                    let sample = rhage.capture_macos.render_synthetic_cursor_for_test(
+                        16, 16, 16.0, 16.0, 2.0, 2.0, 255u8, 255u8, 255u8, 255u8,
+                    )
+                    match sample {
+                        .Some(s) => m.cursor_dedup.encode_if_changed(s)
+                        .None => .None
+                    }
+                }
+            } else {
+                match rhage.capture_macos.capture_system_cursor() {
+                    .Some(sample) => m.cursor_dedup.encode_if_changed(sample)
+                    .None => .None
+                }
+            }
+            put_inner(mut e.inner, .Mac(move m))
+            res
+        }
+        .Linux(l) => {
+            put_inner(mut e.inner, .Linux(move l))
+            .None
+        }
+    }
+    if out is .Some(pkt) {
+        e.last_cursor_pkt = .Some(pkt.clone())
+        return .Some(pkt)
+    }
+    .None
+}
+
+pub fn HostEngine.inject_input(
+    mut e: HostEngine,
+    action: InputAction,
+    now_ns: u64,
+) needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative } {
+    if !e.allow_input || !e.started { return }
+    let taken = std.mem.replace(mut e.inner, .Empty)
+    match move taken {
+        .Empty => ()
+        .Mac(m) => {
+            match action {
+                .MouseMove { x, y } => m.input.move_to(x, y)
+                .MouseButton { button, down, x, y } => m.input.button(button, down, x, y)
+                .ScrollLines { dx, dy } => m.input.wheel(dx.to_i32(), dy.to_i32())
+                .ScrollPixels { has_pos, x, y, dx, dy } => m.input.wheel_pixels(has_pos, x, y, dx, dy)
+                .Key { keysym, down } => m.input.key(keysym, down)
+                .Paste { .. } => ()
+                .Release => m.input.release_all()
+            }
+            put_inner(mut e.inner, .Mac(move m))
+        }
+        .Linux(l) => {
+            let inp_opt = std.mem.replace(mut l.input, .None)
+            if move inp_opt is .Some(inp) {
+                match action {
+                    .MouseMove { x, y } => inp.move_to(x, y)
+                    .MouseButton { button, down, x, y } => inp.button(button, down, x, y)
+                    .ScrollLines { dx, dy } => inp.wheel(dx.to_i32(), dy.to_i32())
+                    .ScrollPixels { has_pos, x, y, dx, dy } => inp.wheel_pixels(has_pos, x, y, dx, dy, now_ns)
+                    .Key { keysym, down } => inp.key(keysym, down)
+                    .Paste { .. } => ()
+                    .Release => inp.release_all()
+                }
+                put_linux_input(mut l.input, move inp)
+            }
+            put_inner(mut e.inner, .Linux(move l))
+        }
+    }
+}
+
+pub fn HostEngine.close(move e: HostEngine) needs { rhage.capture_macos.CaptureNative, rhage_capture_linux.LinuxNative } {
+    let HostEngine { inner, .. } = move e
+    drop_inner(move inner)
+}

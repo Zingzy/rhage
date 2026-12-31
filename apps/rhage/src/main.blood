@@ -1,0 +1,382 @@
+namespace rhage
+
+priv fn run_doctor_cmd(cfg: DoctorConfig) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    rhage_webtransport.UdpBatchSys,
+    rhage.capture_macos.CaptureNative,
+    rhage_capture_linux.LinuxNative,
+} {
+    let out = "rhage doctor v$RHAGE_VERSION (blood 0.0.28)\n"
+    if rhage.capture_macos.is_macos() {
+        let rep = rhage.capture_macos.run_doctor()
+        out.push(rhage.capture_macos.format_doctor_report(rep))
+    } else {
+        let wt_label = if cfg.wt_port > 0 { ":${cfg.wt_port}" } else { "disabled" }
+        let checks = rhage_capture_linux.run_doctor_checks(cfg.display, wt_label)
+        out.push(rhage_capture_linux.format_doctor_table(checks))
+    }
+    let cert_ok = try {
+        let cert = rhage_webtransport.generate_wt_cert(rhage_webtransport.WT_DEFAULT_CERT_VALIDITY_NS, [])?
+        let line = "[PASS] WebTransport 13d P-256 leaf cert: sha256=${cert.hash_hex} expires=${cert.expires_at}\n"
+        cert.wipe()
+        out.push(line)
+        true
+    } catch {
+        e => {
+            out.push("[FAIL] WebTransport cert generation: $e\n")
+            false
+        }
+    }
+    let _ = std.sys.Stdio.write_out(out) catch { _ => () }
+    if cert_ok { 0 } else { 1 }
+}
+
+priv fn wall_unix_us(wall: std.time.Timestamp, fallback_ns: u64) -> u64 {
+    if wall.ns > 0i64 {
+        (wall.ns / 1000i64).to_u64()
+    } else {
+        fallback_ns / 1000u64
+    }
+}
+
+priv fn flush_wt_now(
+    mut wt_opt: Option<rhage_webtransport.RhageWTServer>,
+    now_ns: u64,
+) needs { rhage_webtransport.UdpBatchSys, std.sys.Random } {
+    let taken_wt = std.mem.replace(mut wt_opt, .None)
+    if move taken_wt is .Some(wt) {
+        wt.flush(now_ns)
+        put_wt_server(mut wt_opt, move wt)
+    }
+}
+
+priv fn build_stats_json(
+    p: StreamProfile,
+    hub: SessionHub,
+    engine: HostEngine,
+    wt_port: u16,
+    wt_enabled: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ok\":true,\"engine\":\"rhage\",\"version\":\"$RHAGE_VERSION\",\"backend\":")
+    std.json.push_str(mut out, p.backend)
+    out.push_str(",\"codec\":")
+    std.json.push_str(mut out, p.codec)
+    out.push_str(",\"chroma\":")
+    std.json.push_str(mut out, p.chroma)
+    out.push_str(",\"width\":")
+    out.push_i64(p.width.to_i64())
+    out.push_str(",\"height\":")
+    out.push_i64(p.height.to_i64())
+    out.push_str(",\"fps\":")
+    out.push_i64(p.fps.to_i64())
+    out.push_str(",\"clients\":")
+    out.push_u64(hub.total_viewer_count())
+    out.push_str(",\"wsClients\":")
+    out.push_u64(hub.ws_viewers.len())
+    out.push_str(",\"wtSessions\":")
+    out.push_u64(hub.wt_viewers.len())
+    out.push_str(",\"framesEncoded\":")
+    out.push_u64(engine.frames_encoded)
+    out.push_str(",\"audioPackets\":")
+    out.push_u64(engine.audio_packets)
+    out.push_str(",\"fecShardsSent\":")
+    out.push_u64(hub.fec_shards_sent)
+    out.push_str(",\"wtUniFallbacks\":")
+    out.push_u64(hub.wt_uni_fallbacks)
+    out.push_str(",\"lastGrabUs\":")
+    out.push_u64(engine.last_grab_us.to_u64())
+    out.push_str(",\"lastEncUs\":")
+    out.push_u64(engine.last_enc_us.to_u64())
+    out.push_str(",\"wtEnabled\":")
+    out.push_str(if wt_enabled { "true" } else { "false" })
+    out.push_str(",\"wtPort\":")
+    out.push_u64(wt_port.to_u64())
+    out.push_str("}\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn run_serve_cmd(cfg: ServeConfig) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Env,
+    rhage_webtransport.UdpBatchSys,
+    rhage.capture_macos.CaptureNative,
+    rhage_capture_linux.LinuxNative,
+} {
+    let eff_token: str = if cfg.auto_token {
+        rhage.ws_server.auth.generate_token() catch {
+            err => {
+                std.sys.Stdio.eprintln("rhage: fatal: CSPRNG failed while generating --token auto ($err)")
+                return 1
+            }
+        }
+    } else {
+        cfg.token.clone()
+    }
+    let auth = rhage.ws_server.auth.TokenAuth.new(eff_token)
+
+    let .Some(bind_ip) = parse_ipv4_host(cfg.listen_host) else {
+        std.sys.Stdio.eprintln("rhage: fatal: invalid --listen host '${cfg.listen_host}'")
+        return 1
+    }
+
+    let engine = HostEngine.new_lazy(cfg)
+
+    let wt_opt: Option<rhage_webtransport.RhageWTServer> = if cfg.wt_enabled {
+        let (wt_v4, wt_v6, wt_allow_v6, wt_allow_lo): (str, str, bool, bool) = if bind_ip.addr == 0u32 {
+            ("0.0.0.0", "::", true, false)
+        } else if bind_ip == std.sys.Ipv4Addr.LOCALHOST {
+            ("127.0.0.1", "::1", true, true)
+        } else {
+            (cfg.listen_host.trim(), "", false, false)
+        }
+        let wt_cfg = rhage_webtransport.RhageWTConfig {
+            bind_v4: wt_v4
+            bind_v6: wt_v6
+            port: cfg.wt_port
+            allow_ipv6: wt_allow_v6
+            allow_loopback_punch: wt_allow_lo
+            wt_host: cfg.wt_host.clone()
+            extra_hosts: [cfg.wt_host.clone()]
+            echo_mode: false
+            send_welcome_uni: false
+            auth_token: eff_token.clone()
+        }
+        let srv: Option<rhage_webtransport.RhageWTServer> = try {
+            .Some(rhage_webtransport.RhageWTServer.new(wt_cfg)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("rhage: webtransport bind failed ($err), continuing with WebSocket only")
+                .None
+            }
+        }
+        srv
+    } else {
+        .None
+    }
+
+    let state = rhage.ws_server.http_router.ServerState.new()
+    let wt_port: u16 = 0
+    if wt_opt is .Some(wt) {
+        wt_port = wt.port()
+        state.wt_enabled = true
+        state.wt_port = wt_port
+        state.wt_cert_hash = wt.cert.hash_base64.clone()
+        state.wt_info_json = "${wt.cert_info_json(cfg.wt_host)}\n"
+        if !cfg.cert_out.is_empty() {
+            std.sys.Fs.write(cfg.cert_out, wt.cert.cert_pem.clone()) catch {
+                e => std.sys.Stdio.eprintln("rhage: warning: could not write --cert-out ${cfg.cert_out}: $e")
+            }
+        }
+    }
+
+    let hub = SessionHub.new(cfg.adaptive_fec, cfg.fec_loss)
+    let init_profile = engine.profile()
+    state.stats_json = build_stats_json(init_profile, hub, engine, wt_port, state.wt_enabled)
+
+    let tcp = rhage.ws_server.tcp_server.TcpServer.bind(
+        bind_ip,
+        cfg.port,
+        auth,
+        state,
+        rhage.ws_server.tcp_server.TcpServerConfig {},
+    ) catch {
+        err => {
+            std.sys.Stdio.eprintln("rhage: failed to bind HTTP/WS ${cfg.listen_host}:${cfg.port}: $err")
+            if move wt_opt is .Some(wt) { wt.close() }
+            engine.close()
+            return 1
+        }
+    }
+
+    let sig_watcher: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        _ => .None
+    }
+
+    let access_url = rhage.ws_server.auth.format_access_url("${cfg.listen_host}:${tcp.port}", eff_token)
+    std.sys.Stdio.eprintln("rhage v$RHAGE_VERSION listening on $access_url (backend=${init_profile.backend} codec=${init_profile.codec} ${init_profile.width}x${init_profile.height}@${init_profile.fps}fps wt=${if wt_port > 0 { ":$wt_port" } else { "off" }})")
+
+    let frame_interval_ns: u64 = 1_000_000_000u64 / (if cfg.fps > 0 { cfg.fps.to_u64() } else { 60u64 })
+    let audio_interval_ns: u64 = 20_000_000u64
+    let stats_interval_ns: u64 = 250_000_000u64
+    let last_frame_ns: u64 = 0
+    let last_audio_ns: u64 = 0
+    let last_stats_ns: u64 = 0
+
+    loop {
+        let stop_now = if sig_watcher is .Some(sw) {
+            let got = try { std.sys.Signals.try_recv(sw)? } catch { _ => .None }
+            got.is_some()
+        } else {
+            false
+        }
+        if stop_now { break }
+
+        let has_viewers = hub.active_viewer_count() > 0
+        let poll_wait_ns: u64 = if has_viewers || wt_opt.is_some() { 1_000_000u64 } else { 10_000_000u64 }
+        let _ = tcp.step(.Some(poll_wait_ns)) catch {
+            err => {
+                std.sys.Stdio.eprintln("rhage: tcp poll error: $err")
+                break
+            }
+        }
+
+        let now_ns = std.perf.now_ns()
+        let wall = std.sys.Clock.wall()
+        let wall_us = wall_unix_us(wall, now_ns)
+        let wt_dirty = false
+
+        let ws_events = tcp.drain_events()
+        for ev in ws_events {
+            match ev {
+                .Connected { fd } => {
+                    let _ = engine.ensure_started()
+                    hub.add_ws(fd, mut tcp, engine.profile(), engine.last_cursor_pkt.clone())
+                }
+                .Text { fd, text } => {
+                    hub.on_ws_text(fd, text, mut tcp, mut wt_opt, mut engine, now_ns)
+                }
+                .Binary { fd: _, data } => {
+                    hub.on_binary_input(data.view_of(), mut engine, now_ns)
+                }
+                .Closed { fd, .. } => {
+                    hub.remove_ws(fd)
+                }
+            }
+        }
+
+        let wt_events: Vec<rhage_webtransport.RhageWTEvent> = []
+        let taken_wt = std.mem.replace(mut wt_opt, .None)
+        if move taken_wt is .Some(wt) {
+            wt.step(now_ns, wall)
+            while wt.next_event() is .Some(wev) {
+                wt_events.push(move wev)
+            }
+            put_wt_server(mut wt_opt, move wt)
+        }
+        for wev in wt_events {
+            wt_dirty = true
+            match wev {
+                .SessionOpened { conn, session } => {
+                    let _ = engine.ensure_started()
+                    let tw = std.mem.replace(mut wt_opt, .None)
+                    if move tw is .Some(wt) {
+                        hub.add_wt(conn, session, mut wt, engine.profile(), engine.last_cursor_pkt.clone())
+                        put_wt_server(mut wt_opt, move wt)
+                    }
+                }
+                .BidiStreamOpened { conn, session, stream } => {
+                    let tw = std.mem.replace(mut wt_opt, .None)
+                    if move tw is .Some(wt) {
+                        hub.attach_wt_bidi(conn, session, stream, mut wt, engine.profile())
+                        put_wt_server(mut wt_opt, move wt)
+                    }
+                }
+                .StreamData { conn, stream, bytes } => {
+                    hub.on_wt_stream_data(conn, stream, bytes.view_of(), mut tcp, mut wt_opt, mut engine, now_ns)
+                }
+                .Datagram { conn, session, bytes } => {
+                    hub.on_wt_datagram(conn, session, bytes.view_of(), mut tcp, mut wt_opt, mut engine, now_ns)
+                }
+                .SessionEnded { conn, session, .. } => {
+                    hub.remove_wt_session(conn, session)
+                }
+                .ConnClosed { conn, .. } => {
+                    hub.remove_wt_conn(conn)
+                }
+                _ => ()
+            }
+        }
+
+        if hub.active_viewer_count() > 0 {
+            if last_frame_ns == 0 || (now_ns >= last_frame_ns && now_ns - last_frame_ns >= frame_interval_ns) {
+                last_frame_ns = now_ns
+                let want_idr = hub.force_idr
+                if engine.capture_frame(wall_us, want_idr) is .Some(pkt) {
+                    if pkt.is_keyframe { hub.force_idr = false }
+                    hub.broadcast_video(pkt, mut tcp, mut wt_opt)
+                    tcp.state.last_frame_seq = engine.frames_encoded
+                    wt_dirty = true
+                }
+            }
+            if cfg.demo_audio && (last_audio_ns == 0 || (now_ns >= last_audio_ns && now_ns - last_audio_ns >= audio_interval_ns)) {
+                last_audio_ns = now_ns
+                if engine.next_audio_packet(wall_us) is .Some(apkt) {
+                    hub.broadcast_aux_binary(apkt.view_of(), mut tcp, mut wt_opt)
+                    wt_dirty = true
+                }
+            }
+            if engine.poll_cursor() is .Some(cpkt) {
+                hub.broadcast_aux_binary(cpkt.view_of(), mut tcp, mut wt_opt)
+                wt_dirty = true
+            }
+        }
+
+        if wt_dirty && wt_opt.is_some() {
+            flush_wt_now(mut wt_opt, std.perf.now_ns())
+        }
+
+        if last_stats_ns == 0 || (now_ns >= last_stats_ns && now_ns - last_stats_ns >= stats_interval_ns) {
+            if wt_opt is .Some(wt) {
+                tcp.state.wt_info_json = "${wt.cert_info_json(cfg.wt_host)}\n"
+            }
+            tcp.state.stats_json = build_stats_json(engine.profile(), hub, engine, wt_port, tcp.state.wt_enabled)
+            last_stats_ns = now_ns
+        }
+    }
+
+    if move sig_watcher is .Some(sw) {
+        let _ = std.sys.Signals.close(move sw) catch { _ => () }
+    }
+    tcp.close()
+    if move wt_opt is .Some(wt) { wt.close() }
+    engine.close()
+    0
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    provide {
+        rhage_webtransport.UdpBatchSys,
+        rhage.capture_macos.CaptureNative,
+        rhage_capture_linux.LinuxNative,
+    } {
+        let args = std.os.args()
+        let cmd = parse_cli(args.view_of(), rhage.capture_macos.is_macos())
+        match cmd {
+            .Version => {
+                let _ = std.sys.Stdio.write_out("rhage $RHAGE_VERSION (blood 0.0.28)\n") catch { _ => () }
+                0
+            }
+            .Help => {
+                let _ = std.sys.Stdio.write_out(help_text()) catch { _ => () }
+                0
+            }
+            .Doctor(dcfg) => run_doctor_cmd(dcfg)
+            .Serve(scfg) => run_serve_cmd(scfg)
+        }
+    }
+}

@@ -1,0 +1,67 @@
+namespace vtls
+
+priv fn xw_push_san_list(mut out: std.bytes.Bytes, names: [ServerName]) {
+    let m = xw_push_ext_header(mut out, [0x55, 0x1d, 0x11], false)
+    let seq = xw_open(mut out, DER_SEQUENCE)
+    for name in names {
+        match name {
+            ServerName.Dns { name: dns } => xw_push(mut out, X509_NAME_DNS, dns)
+            ServerName.Ip4 { addr } => {
+                let b: [u8; 4] = [0; 4]
+                std.bytes.store_u32_be_slice(mut b, 0, addr)
+                xw_push(mut out, X509_NAME_IP, b)
+            }
+            ServerName.Ip6 { hi, lo } => {
+                let b: [u8; 16] = [0; 16]
+                std.bytes.store_u64_be_slice(mut b, 0, hi)
+                std.bytes.store_u64_be_slice(mut b, 8, lo)
+                xw_push(mut out, X509_NAME_IP, b)
+            }
+        }
+    }
+    xw_close(mut out, seq)
+    xw_push_ext_close(mut out, m)
+}
+
+priv fn xw_push_self_signed_leaf_extensions(mut out: std.bytes.Bytes, key_id: [u8], names: [ServerName]) {
+    let wrap = xw_open(mut out, X509_EXTENSIONS)
+    let list = xw_open(mut out, DER_SEQUENCE)
+    xw_push_ski(mut out, key_id)
+    out.push_bytes(XW_BC_EE)
+    out.push_bytes(XW_KU_EE)
+    out.push_bytes(XW_EKU_SRV)
+    if names.len > 0 { xw_push_san_list(mut out, names) }
+    xw_close(mut out, list)
+    xw_close(mut out, wrap)
+}
+
+pub fn cert_self_signed_leaf_p256(
+    common_name: str,
+    validity: CertValidity,
+    key: [u8; 32],
+    serial: [u8; 16],
+    sans: [ServerName],
+) -> Vec<u8> fails { CertWriteError } {
+    let key_buf: [u8; 32] = key
+    defer zeroize_bytes(mut key_buf)
+    xw_check_name(common_name)?
+    xw_check_key(key_buf)?
+    let ser_at: u64 = xw_serial_start(serial)?
+    if validity.not_before.ns > validity.not_after.ns { fail CertWriteError.InvalidValidity }
+    let pub_pt: [u8; 65] = [0; 65]
+    defer zeroize_bytes(mut pub_pt)
+    p256_public_into(key_buf, mut pub_pt)
+    let out = std.bytes.Bytes.with_capacity(640 + sans.len * 32)
+    let cert_body = xw_open(mut out, DER_SEQUENCE)
+    let tbs_body = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_V3)
+    xw_push_serial(mut out, serial, ser_at)
+    out.push_bytes(XW_SIG_ALG)
+    xw_push_name(mut out, common_name)
+    xw_push_validity(mut out, validity)
+    xw_push_name(mut out, common_name)
+    xw_push_spki(mut out, pub_pt)
+    xw_push_self_signed_leaf_extensions(mut out, xw_key_id_from_point(pub_pt), sans)
+    xw_finish_signed(mut out, cert_body, tbs_body, key_buf)
+    out.into_vec()
+}

@@ -1,0 +1,180 @@
+namespace rhage_webtransport
+
+pub const WT_MAX_CERT_VALIDITY_NS: i64 = 14 * 24 * 60 * 60 * 1_000_000_000
+pub const WT_DEFAULT_CERT_VALIDITY_NS: i64 = 13 * 24 * 60 * 60 * 1_000_000_000
+pub const WT_CERT_BACKDATE_NS: i64 = 60 * 1_000_000_000
+
+@derive(Eq, Show)
+pub enum CertGenError {
+    RandomFailed
+    InvalidHost { host: str }
+    WriteFailed { fault: vtls.CertWriteError }
+    KeyFailed { fault: vtls.ServerConfigError }
+}
+
+pub struct WtCertificate {
+    pub cert_der: Vec<u8>
+    pub cert_pem: Vec<u8>
+    pub key_scalar: [u8; 32]
+    pub hash: [u8; 32]
+    pub hash_hex: str
+    pub hash_base64: str
+    pub not_before: std.time.Timestamp
+    pub not_after: std.time.Timestamp
+    pub expires_at: str
+    pub dns_names: Vec<str>
+}
+
+pub fn WtCertificate.wipe(mut cert: WtCertificate) {
+    std.crypto.Wipe.wipe_in_place(mut cert.key_scalar)
+}
+
+pub fn WtCertificate.to_server_identity(cert: WtCertificate) -> vtls.ServerIdentity fails { CertGenError } {
+    let key = try { vtls.ServerKey.p256(cert.key_scalar)? } catch { fault => fail CertGenError.KeyFailed { fault } }
+    vtls.ServerIdentity {
+        chain: [cert.cert_der.clone()],
+        key,
+        names: cert.dns_names.clone(),
+    }
+}
+
+pub fn WtCertificate.to_tls_server(cert: WtCertificate, move alpn: Vec<str>) -> vtls.TlsServer fails { CertGenError } {
+    let identity = cert.to_server_identity()?
+    let ids = Vec.new_linear<vtls.ServerIdentity>()
+    ids.push_linear(move identity)
+    let cfg = vtls.ServerConfig {
+        identities: ids,
+        fallback: .Some(0),
+        alpn,
+    }
+    try { vtls.TlsServer.from_config(move cfg)? } catch { fault => fail CertGenError.KeyFailed { fault } }
+}
+
+priv fn draw_p256_scalar() -> [u8; 32] needs { std.sys.Random } fails { CertGenError } {
+    let out: [u8; 32] = [0; 32]
+    for _ in 0..64 {
+        let raw = std.sys.Random.bytes(32) catch { _ => { std.crypto.Wipe.wipe_in_place(mut out); fail CertGenError.RandomFailed } }
+        let ok_len = raw.len() == 32
+        if ok_len {
+            let _ = std.slice.copy_bytes(mut out, raw.view_of())
+        }
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        if !ok_len {
+            std.crypto.Wipe.wipe_in_place(mut out)
+            fail CertGenError.RandomFailed
+        }
+        if vtls.p256_scalar_valid(out) { return out }
+        std.crypto.Wipe.wipe_in_place(mut out)
+    }
+    fail CertGenError.RandomFailed
+}
+
+priv fn draw_serial16() -> [u8; 16] needs { std.sys.Random } fails { CertGenError } {
+    let raw = std.sys.Random.bytes(16) catch { _ => fail CertGenError.RandomFailed }
+    if raw.len() != 16 { fail CertGenError.RandomFailed }
+    let serial: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut serial, raw.view_of())
+    serial[0] &= 0x7f
+    if serial[0] == 0 { serial[0] = 0x01 }
+    serial
+}
+
+priv fn same_server_name(a: vtls.ServerName, b: vtls.ServerName) -> bool {
+    match (a, b) {
+        (vtls.ServerName.Dns { name: x }, vtls.ServerName.Dns { name: y }) => x == y
+        (vtls.ServerName.Ip4 { addr: x }, vtls.ServerName.Ip4 { addr: y }) => x == y
+        (vtls.ServerName.Ip6 { hi: xh, lo: xl }, vtls.ServerName.Ip6 { hi: yh, lo: yl }) => xh == yh && xl == yl
+        _ => false
+    }
+}
+
+priv fn contains_san(xs: Vec<vtls.ServerName>, needle: vtls.ServerName) -> bool {
+    for s in xs {
+        if same_server_name(s, needle) { return true }
+    }
+    false
+}
+
+priv fn build_sans(extra_hosts: [str]) -> (Vec<vtls.ServerName>, Vec<str>) fails { CertGenError } {
+    let sans: Vec<vtls.ServerName> = []
+    let dns_names: Vec<str> = []
+    let defaults: [str; 3] = ["localhost", "127.0.0.1", "::1"]
+    for h in defaults {
+        let sn = try { vtls.ServerName.parse(h)? } catch { vtls.BadServerName { .. } => fail CertGenError.InvalidHost { host: h.clone() } }
+        if !contains_san(sans, sn) {
+            if sn is vtls.ServerName.Dns { name } { dns_names.push(name.clone()) }
+            sans.push(sn)
+        }
+    }
+    for raw in extra_hosts {
+        let h = raw.trim()
+        if h.is_empty() { continue }
+        let sn = try { vtls.ServerName.parse(h)? } catch { vtls.BadServerName { .. } => fail CertGenError.InvalidHost { host: h.clone() } }
+        if contains_san(sans, sn) { continue }
+        if sn is vtls.ServerName.Dns { name } { dns_names.push(name.clone()) }
+        sans.push(sn)
+    }
+    (sans, dns_names)
+}
+
+pub fn generate_wt_cert(
+    validity_ns: i64,
+    extra_hosts: [str],
+) -> WtCertificate needs { std.sys.Clock, std.sys.Random } fails { CertGenError } {
+    let dur = if validity_ns <= WT_CERT_BACKDATE_NS || validity_ns > WT_MAX_CERT_VALIDITY_NS {
+        WT_DEFAULT_CERT_VALIDITY_NS
+    } else {
+        validity_ns
+    }
+    let now = std.sys.Clock.wall()
+    let not_before = std.time.Timestamp { ns: now.ns - WT_CERT_BACKDATE_NS }
+    let not_after = std.time.Timestamp { ns: not_before.ns + dur }
+    let key = draw_p256_scalar()?
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let serial = draw_serial16()?
+    generate_wt_cert_deterministic(
+        "rhage-webtransport",
+        vtls.CertValidity { not_before, not_after },
+        key,
+        serial,
+        extra_hosts,
+    )?
+}
+
+pub fn generate_wt_cert_deterministic(
+    common_name: str,
+    validity: vtls.CertValidity,
+    key_scalar: [u8; 32],
+    serial: [u8; 16],
+    extra_hosts: [str],
+) -> WtCertificate fails { CertGenError } {
+    let key_copy: [u8; 32] = key_scalar
+    defer std.crypto.Wipe.wipe_in_place(mut key_copy)
+    if validity.not_after.ns <= validity.not_before.ns || validity.not_after.ns - validity.not_before.ns > WT_MAX_CERT_VALIDITY_NS {
+        fail CertGenError.WriteFailed { fault: vtls.CertWriteError.InvalidValidity }
+    }
+    let (sans, dns_names) = build_sans(extra_hosts)?
+    let cert_der = try {
+        vtls.cert_self_signed_leaf_p256(common_name, validity, key_copy, serial, sans.view_of())?
+    } catch {
+        fault => fail CertGenError.WriteFailed { fault }
+    }
+    let hash: [u8; 32] = [0; 32]
+    vtls.hash_into(vtls.HashAlg.Sha256, cert_der.view_of(), mut hash)
+    let hash_hex = std.enc.hex_str(hash)
+    let hash_base64 = std.enc.base64_str(hash, std.enc.Base64.Standard)
+    let cert_pem = vtls.cert_pem(cert_der.view_of())
+    let expires_at = std.time.format_rfc3339(validity.not_after)
+    WtCertificate {
+        cert_der,
+        cert_pem,
+        key_scalar: key_copy,
+        hash,
+        hash_hex,
+        hash_base64,
+        not_before: validity.not_before,
+        not_after: validity.not_after,
+        expires_at,
+        dns_names,
+    }
+}

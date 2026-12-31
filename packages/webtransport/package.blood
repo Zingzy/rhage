@@ -1,0 +1,19 @@
+Package {
+    name: "rhage_webtransport"
+    src: "src"
+    caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Env]
+    ffi: Ffi {
+        symbols: [
+            "rhage_udp_bind",
+            "rhage_udp_close",
+            "rhage_udp_getsock_port",
+            "rhage_udp_backend",
+            "rhage_udp_send_one",
+            "rhage_udp_send_batch",
+            "rhage_udp_recv_batch",
+        ]
+        common: Link {
+            c_sources: ["c/udp_batch.c"]
+        }
+    }
+}

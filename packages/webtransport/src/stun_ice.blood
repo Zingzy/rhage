@@ -1,0 +1,473 @@
+namespace rhage_webtransport
+
+pub const STUN_HEADER_SIZE: u64 = 20
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112a442
+pub const STUN_TYPE_BINDING_REQUEST: u16 = 0x0001
+pub const STUN_TYPE_BINDING_SUCCESS: u16 = 0x0101
+pub const STUN_TYPE_BINDING_ERROR: u16 = 0x0111
+pub const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS_ALT: u16 = 0x8020
+pub const STUN_FAMILY_IPV4: u8 = 0x01
+pub const STUN_FAMILY_IPV6: u8 = 0x02
+
+pub const DEFAULT_STUN_TIMEOUT_NS: u64 = 800_000_000
+pub const DEFAULT_NAT_KEEPALIVE_NS: u64 = 20_000_000_000
+pub const DEFAULT_PUNCH_PROBE_COUNT: u64 = 5
+pub const MAX_PUNCH_PROBE_COUNT: u64 = 8
+pub const DEFAULT_PUNCH_PROBE_INTERVAL_NS: u64 = 20_000_000
+
+@derive(Eq, Show, Copy)
+pub enum NatType {
+    Open
+    EndpointIndependent
+    Symmetric
+    LocalOnly
+}
+
+pub fn NatType.as_str(t: NatType) -> str {
+    match t {
+        .Open => "open"
+        .EndpointIndependent => "endpoint-independent"
+        .Symmetric => "symmetric"
+        .LocalOnly => "local-only"
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum StunError {
+    InvalidHeader
+    InvalidLength
+    TruncatedAttr
+    UnsupportedFamily
+    DisallowedPeerIp
+    RandomFailed
+}
+
+pub struct StunMessage {
+    pub msg_type: u16
+    pub tx_id: [u8; 12]
+    pub mapped: Option<std.sys.SocketAddr>
+}
+
+@derive(Copy)
+pub struct StunDemuxStats {
+    pub stun_packets_in: u64 = 0
+    pub stun_requests_replied: u64 = 0
+    pub stun_responses_matched: u64 = 0
+    pub stun_errors_in: u64 = 0
+    pub punch_probes_sent: u64 = 0
+    pub keepalives_sent: u64 = 0
+}
+
+pub struct StunProbeResult {
+    pub server: str
+    pub mapped_addr: Option<std.sys.SocketAddr>
+    pub rtt_ms: f64
+}
+
+pub struct NatDiscoveryResult {
+    pub public_addr: Option<std.sys.SocketAddr>
+    pub nat_type: NatType
+    pub stun_rtt_ms: f64
+    pub primary_server: str
+}
+
+/// RFC 7983 first-byte demux (b <= 3, i.e. top 2 bits == 00) plus RFC 5389 magic cookie check.
+/// QUIC packets always have bit 6 set (>= 0x40), so non-STUN traffic exits on the first byte test.
+pub fn is_stun_packet(bytes: [u8]) -> bool {
+    if bytes.len < STUN_HEADER_SIZE { return false }
+    if (bytes[0] & 0xc0) != 0 { return false }
+    std.bytes.load_u32_be(bytes, 4) == STUN_MAGIC_COOKIE
+}
+
+pub fn new_stun_tx_id() -> [u8; 12] needs { std.sys.Random } fails { StunError } {
+    let raw = std.sys.Random.bytes(12) catch { _ => fail .RandomFailed }
+    if raw.len() != 12 { fail .RandomFailed }
+    let tx: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut tx, raw.view_of())
+    tx
+}
+
+pub fn encode_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
+    let pkt: [u8; 20] = [0; 20]
+    std.bytes.store_u16_be_slice(mut pkt, 0, STUN_TYPE_BINDING_REQUEST)
+    std.bytes.store_u16_be_slice(mut pkt, 2, 0)
+    std.bytes.store_u32_be_slice(mut pkt, 4, STUN_MAGIC_COOKIE)
+    for i in 0..12 { pkt[8 + i] = tx_id[i] }
+    pkt
+}
+
+pub fn encode_stun_binding_response(tx_id: [u8; 12], addr: std.sys.SocketAddr) -> Vec<u8> {
+    let cookie: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut cookie, 0, STUN_MAGIC_COOKIE)
+    let x_port: u16 = addr.port() ^ ((STUN_MAGIC_COOKIE >> 16).to_u16())
+    let out = std.bytes.Bytes.with_capacity(44)
+    out.push_u16_be(STUN_TYPE_BINDING_SUCCESS)
+    match addr.ip() {
+        .V4(ip4) => {
+            out.push_u16_be(12)
+            out.push_u32_be(STUN_MAGIC_COOKIE)
+            out.push_bytes(tx_id)
+            out.push_u16_be(STUN_ATTR_XOR_MAPPED_ADDRESS)
+            out.push_u16_be(8)
+            out.push_byte(0)
+            out.push_byte(STUN_FAMILY_IPV4)
+            out.push_u16_be(x_port)
+            let raw_ip: [u8; 4] = [0; 4]
+            std.bytes.store_u32_be_slice(mut raw_ip, 0, ip4.addr)
+            for i in 0..4 { out.push_byte(raw_ip[i] ^ cookie[i]) }
+        }
+        .V6(ip6) => {
+            out.push_u16_be(24)
+            out.push_u32_be(STUN_MAGIC_COOKIE)
+            out.push_bytes(tx_id)
+            out.push_u16_be(STUN_ATTR_XOR_MAPPED_ADDRESS)
+            out.push_u16_be(20)
+            out.push_byte(0)
+            out.push_byte(STUN_FAMILY_IPV6)
+            out.push_u16_be(x_port)
+            let raw_ip: [u8; 16] = [0; 16]
+            std.bytes.store_u64_be_slice(mut raw_ip, 0, ip6.hi)
+            std.bytes.store_u64_be_slice(mut raw_ip, 8, ip6.lo)
+            for i in 0..4 { out.push_byte(raw_ip[i] ^ cookie[i]) }
+            for i in 0..12 { out.push_byte(raw_ip[4 + i] ^ tx_id[i]) }
+        }
+    }
+    out.into_vec()
+}
+
+pub fn encode_stun_binding_response_mapped(tx_id: [u8; 12], addr: std.sys.SocketAddr) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(44)
+    out.push_u16_be(STUN_TYPE_BINDING_SUCCESS)
+    match addr.ip() {
+        .V4(ip4) => {
+            out.push_u16_be(12)
+            out.push_u32_be(STUN_MAGIC_COOKIE)
+            out.push_bytes(tx_id)
+            out.push_u16_be(STUN_ATTR_MAPPED_ADDRESS)
+            out.push_u16_be(8)
+            out.push_byte(0)
+            out.push_byte(STUN_FAMILY_IPV4)
+            out.push_u16_be(addr.port())
+            out.push_u32_be(ip4.addr)
+        }
+        .V6(ip6) => {
+            out.push_u16_be(24)
+            out.push_u32_be(STUN_MAGIC_COOKIE)
+            out.push_bytes(tx_id)
+            out.push_u16_be(STUN_ATTR_MAPPED_ADDRESS)
+            out.push_u16_be(20)
+            out.push_byte(0)
+            out.push_byte(STUN_FAMILY_IPV6)
+            out.push_u16_be(addr.port())
+            out.push_u64_be(ip6.hi)
+            out.push_u64_be(ip6.lo)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn parse_stun_addr_attr(val: [u8], use_xor: bool, xor_mask: [u8]) -> std.sys.SocketAddr fails { StunError } {
+    if val.len < 8 { fail .TruncatedAttr }
+    let family = val[1]
+    let port_raw = std.bytes.load_u16_be(val, 2)
+    let port = if use_xor { port_raw ^ ((STUN_MAGIC_COOKIE >> 16).to_u16()) } else { port_raw }
+    match family {
+        STUN_FAMILY_IPV4 => {
+            if val.len != 8 { fail .InvalidLength }
+            let ip_bytes: [u8; 4] = [0; 4]
+            for i in 0..4 {
+                ip_bytes[i] = if use_xor { val[4 + i] ^ xor_mask[i] } else { val[4 + i] }
+            }
+            let ip4 = std.sys.Ipv4Addr { addr: std.bytes.load_u32_be(ip_bytes, 0) }
+            std.sys.SocketAddr.v4(ip4, port)
+        }
+        STUN_FAMILY_IPV6 => {
+            if val.len != 20 { fail .InvalidLength }
+            let ip_bytes: [u8; 16] = [0; 16]
+            for i in 0..16 {
+                ip_bytes[i] = if use_xor { val[4 + i] ^ xor_mask[i] } else { val[4 + i] }
+            }
+            let ip6 = std.sys.Ipv6Addr {
+                hi: std.bytes.load_u64_be(ip_bytes, 0),
+                lo: std.bytes.load_u64_be(ip_bytes, 8),
+            }
+            std.sys.SocketAddr.v6(ip6, port)
+        }
+        _ => fail .UnsupportedFamily
+    }
+}
+
+pub fn parse_stun_message(pkt: [u8]) -> StunMessage fails { StunError } {
+    if !is_stun_packet(pkt) { fail .InvalidHeader }
+    let msg_type = std.bytes.load_u16_be(pkt, 0)
+    let msg_len = std.bytes.load_u16_be(pkt, 2).to_u64()
+    if (msg_len % 4) != 0 || STUN_HEADER_SIZE + msg_len != pkt.len {
+        fail .InvalidLength
+    }
+    let tx_id: [u8; 12] = [0; 12]
+    for i in 0..12 { tx_id[i] = pkt[8 + i] }
+    let xor_addr: Option<std.sys.SocketAddr> = .None
+    let plain_addr: Option<std.sys.SocketAddr> = .None
+    let pos: u64 = STUN_HEADER_SIZE
+    let end: u64 = STUN_HEADER_SIZE + msg_len
+    while pos + 4 <= end {
+        let attr_type = std.bytes.load_u16_be(pkt, pos)
+        let attr_len = std.bytes.load_u16_be(pkt, pos + 2).to_u64()
+        pos += 4
+        if pos + attr_len > end { fail .TruncatedAttr }
+        let val = pkt[pos..pos + attr_len]
+        match attr_type {
+            STUN_ATTR_XOR_MAPPED_ADDRESS | STUN_ATTR_XOR_MAPPED_ADDRESS_ALT => {
+                let parsed = parse_stun_addr_attr(val, true, pkt[4..20])?
+                xor_addr = .Some(parsed)
+            }
+            STUN_ATTR_MAPPED_ADDRESS => {
+                let parsed = parse_stun_addr_attr(val, false, pkt[4..20])?
+                plain_addr = .Some(parsed)
+            }
+            _ => ()
+        }
+        let padded = (attr_len + 3) & (~3u64)
+        if pos + padded > end { fail .TruncatedAttr }
+        pos += padded
+    }
+    if pos != end { fail .InvalidLength }
+    let mapped: Option<std.sys.SocketAddr> = match xor_addr {
+        .Some(a) => .Some(a)
+        .None => plain_addr
+    }
+    StunMessage { msg_type, tx_id, mapped }
+}
+
+pub fn classify_nat(results: [StunProbeResult], local_port: u16) -> NatDiscoveryResult {
+    let best_addr: Option<std.sys.SocketAddr> = .None
+    let best_server: str = ""
+    let best_rtt: f64 = 1e18
+    let first_text: Option<str> = .None
+    let symmetric: bool = false
+    let ok_count: u64 = 0
+    for r in results {
+        let .Some(addr) = r.mapped_addr else { continue }
+        ok_count += 1
+        let t = addr.text()
+        match first_text {
+            .None => first_text = .Some(t)
+            .Some(prev) => if prev != t { symmetric = true }
+        }
+        if r.rtt_ms < best_rtt {
+            best_rtt = r.rtt_ms
+            best_addr = .Some(addr)
+            best_server = r.server.clone()
+        }
+    }
+    if ok_count == 0 {
+        return NatDiscoveryResult {
+            public_addr: .None,
+            nat_type: .LocalOnly,
+            stun_rtt_ms: 0.0,
+            primary_server: "",
+        }
+    }
+    if symmetric {
+        return NatDiscoveryResult {
+            public_addr: best_addr,
+            nat_type: .Symmetric,
+            stun_rtt_ms: best_rtt,
+            primary_server: best_server,
+        }
+    }
+    let nat = if best_addr is .Some(a) && is_public_direct_mapping(a, local_port) {
+        NatType.Open
+    } else {
+        NatType.EndpointIndependent
+    }
+    NatDiscoveryResult {
+        public_addr: best_addr,
+        nat_type: nat,
+        stun_rtt_ms: best_rtt,
+        primary_server: best_server,
+    }
+}
+
+priv fn is_public_direct_mapping(addr: std.sys.SocketAddr, local_port: u16) -> bool {
+    if addr.port() != local_port { return false }
+    match addr.ip() {
+        .V4(ip4) => {
+            let a = ip4.addr
+            let b0 = (a >> 24) & 0xff
+            let b1 = (a >> 16) & 0xff
+            if b0 == 0 || b0 == 127 || b0 == 10 { return false }
+            if b0 == 172 && b1 >= 16 && b1 <= 31 { return false }
+            if b0 == 192 && b1 == 168 { return false }
+            if b0 == 169 && b1 == 254 { return false }
+            true
+        }
+        .V6(ip6) => {
+            if ip6.hi == 0 && (ip6.lo == 0 || ip6.lo == 1) { return false }
+            if (ip6.hi >> 48) == 0xfe80 { return false }
+            if (ip6.hi >> 56) == 0xfc || (ip6.hi >> 56) == 0xfd { return false }
+            true
+        }
+    }
+}
+
+priv fn is_allowed_punch_ipv4(addr: u32, allow_loopback: bool) -> bool {
+    let b0 = (addr >> 24) & 0xff
+    let b1 = (addr >> 16) & 0xff
+    // Reject 0.0.0.0/8 (unspecified/this-network) and 224.0.0.0/3 (multicast, reserved, broadcast).
+    if b0 == 0 || b0 >= 224 { return false }
+    // Reject IPv4 link-local 169.254.0.0/16.
+    if b0 == 169 && b1 == 254 { return false }
+    // Optionally reject loopback 127.0.0.0/8.
+    if !allow_loopback && b0 == 127 { return false }
+    true
+}
+
+pub fn is_allowed_punch_peer_with(addr: std.sys.SocketAddr, allow_loopback: bool) -> bool {
+    if addr.port() == 0 { return false }
+    match addr.ip() {
+        .V4(ip4) => is_allowed_punch_ipv4(ip4.addr, allow_loopback)
+        .V6(ip6) => {
+            // Unspecified ::
+            if ip6.hi == 0 && ip6.lo == 0 { return false }
+            // Loopback ::1
+            if ip6.hi == 0 && ip6.lo == 1 { return allow_loopback }
+            // IPv4-mapped IPv6 ::ffff:0:0/96 -> validate embedded IPv4
+            if ip6.hi == 0 && (ip6.lo >> 32) == 0xffff {
+                let embedded = (ip6.lo & 0xffff_ffff).to_u32()
+                return is_allowed_punch_ipv4(embedded, allow_loopback)
+            }
+            // Multicast ff00::/8
+            if (ip6.hi >> 56) == 0xff { return false }
+            // Link-local fe80::/10
+            if (ip6.hi & 0xffc0_0000_0000_0000) == 0xfe80_0000_0000_0000 { return false }
+            true
+        }
+    }
+}
+
+pub fn is_allowed_punch_peer(addr: std.sys.SocketAddr) -> bool {
+    is_allowed_punch_peer_with(addr, true)
+}
+
+priv struct PendingStun {
+    tx_id: [u8; 12]
+    sent_ns: u64
+    server: str
+    server_addr: Option<std.sys.SocketAddr>
+}
+
+/// Zero-overhead RFC 7983 demultiplexer for a UDP socket shared between STUN and QUIC.
+pub struct StunDemux {
+    priv pending: Vec<PendingStun> = []
+    pub stats: StunDemuxStats = StunDemuxStats {}
+    pub public_addr: Option<std.sys.SocketAddr> = .None
+    pub nat_type: NatType = .LocalOnly
+    pub stun_rtt_ms: f64 = 0.0
+}
+
+pub fn StunDemux.new() -> StunDemux { StunDemux {} }
+
+priv fn StunDemux.prune_expired(mut d: StunDemux, now_ns: u64) {
+    let i: u64 = 0
+    while i < d.pending.len() {
+        let sent = d.pending[i].sent_ns
+        if now_ns >= sent && now_ns - sent > DEFAULT_STUN_TIMEOUT_NS {
+            let _ = d.pending.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn pending_matches_sender(p: PendingStun, from: std.sys.SocketAddr) -> bool {
+    match p.server_addr {
+        .Some(expected) => expected == from
+        .None => true
+    }
+}
+
+/// Returns `.Some(response_bytes)` if the packet was a STUN Binding Request to reply to,
+/// or `.None` if it was a STUN response/error/invalid packet consumed internally.
+/// Callers MUST check `is_stun_packet(pkt)` first on the hot path to avoid calling this for QUIC.
+pub fn StunDemux.handle_packet(mut d: StunDemux, pkt: [u8], from: std.sys.SocketAddr, now_ns: u64) -> Option<Vec<u8>> {
+    d.stats.stun_packets_in += 1
+    d.prune_expired(now_ns)
+    let msg = parse_stun_message(pkt) catch {
+        StunError.InvalidHeader | StunError.InvalidLength | StunError.TruncatedAttr | StunError.UnsupportedFamily | StunError.DisallowedPeerIp | StunError.RandomFailed => return .None
+    }
+    match msg.msg_type {
+        STUN_TYPE_BINDING_REQUEST => {
+            d.stats.stun_requests_replied += 1
+            .Some(encode_stun_binding_response(msg.tx_id, from))
+        }
+        STUN_TYPE_BINDING_SUCCESS => {
+            for i in 0..d.pending.len() {
+                if d.pending[i].tx_id == msg.tx_id && pending_matches_sender(d.pending[i], from) {
+                    let p = d.pending[i].clone()
+                    let _ = d.pending.try_remove(i)
+                    d.stats.stun_responses_matched += 1
+                    let rtt_ns = if now_ns >= p.sent_ns { now_ns - p.sent_ns } else { 0 }
+                    d.stun_rtt_ms = rtt_ns.to_f64() / 1_000_000.0
+                    if msg.mapped is .Some(m) {
+                        d.public_addr = .Some(m)
+                        if d.nat_type == .LocalOnly { d.nat_type = .EndpointIndependent }
+                    }
+                    break
+                }
+            }
+            .None
+        }
+        STUN_TYPE_BINDING_ERROR => {
+            d.stats.stun_errors_in += 1
+            for i in 0..d.pending.len() {
+                if d.pending[i].tx_id == msg.tx_id && pending_matches_sender(d.pending[i], from) {
+                    let _ = d.pending.try_remove(i)
+                    break
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn StunDemux.register_probe(mut d: StunDemux, tx_id: [u8; 12], server: str, now_ns: u64) {
+    d.prune_expired(now_ns)
+    while d.pending.len() >= 64 {
+        let _ = d.pending.try_remove(0)
+    }
+    let server_addr: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(server.trim())?) } catch { std.Malformed { .. } => .None }
+    d.pending.push(PendingStun { tx_id, sent_ns: now_ns, server: server.clone(), server_addr })
+}
+
+pub fn StunDemux.build_punch_probes_with(
+    mut d: StunDemux,
+    peer: std.sys.SocketAddr,
+    count: u64,
+    allow_loopback: bool,
+) -> Vec<[u8; 20]> needs { std.sys.Random } fails { StunError } {
+    if !is_allowed_punch_peer_with(peer, allow_loopback) { fail .DisallowedPeerIp }
+    let requested = if count == 0 { DEFAULT_PUNCH_PROBE_COUNT } else { count }
+    let n = std.num.min(requested, MAX_PUNCH_PROBE_COUNT)
+    let out: Vec<[u8; 20]> = []
+    for _ in 0..n {
+        let tx = new_stun_tx_id()?
+        out.push(encode_stun_binding_request(tx))
+        d.stats.punch_probes_sent += 1
+    }
+    out
+}
+
+pub fn StunDemux.build_punch_probes(mut d: StunDemux, peer: std.sys.SocketAddr, count: u64) -> Vec<[u8; 20]> needs { std.sys.Random } fails { StunError } {
+    d.build_punch_probes_with(peer, count, true)?
+}
+
+pub fn StunDemux.next_keepalive_probe(mut d: StunDemux, server: str, now_ns: u64) -> [u8; 20] needs { std.sys.Random } fails { StunError } {
+    let tx = new_stun_tx_id()?
+    d.register_probe(tx, server, now_ns)
+    d.stats.keepalives_sent += 1
+    encode_stun_binding_request(tx)
+}

@@ -1,0 +1,262 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+///
+/// fork: the TLS 1.3 handshake as QUIC uses it (RFC 9001). QUIC carries handshake messages in CRYPTO frames and
+/// protects its packets itself, so nothing here is encrypted: the caller moves whole messages between CRYPTO
+/// streams and this type, and takes the traffic secrets as they appear.
+///
+/// The record layer below stays in place: protected records are written with `RecordStyle.Quic`, content and type in
+/// the clear. This file adds and removes the record headers.
+namespace vtls
+
+/// Which packets a handshake message travels in.
+@derive(Eq, Copy, Show)
+pub enum QuicLevel { Initial, Handshake }
+
+/// The two traffic secrets of one level, in the first `suite.hash().len()` bytes.
+@derive(Copy)
+pub struct QuicSecrets { pub suite: CipherSuite, pub client: [u8; 48], pub server: [u8; 48] }
+
+/// What the finished handshake agreed on.
+pub struct QuicPeer {
+    pub suite: CipherSuite
+    pub group: Group
+    pub alpn: Option<str>
+    /// The peer's verified leaf certificate.
+    pub cert_der: Option<Vec<u8>>
+}
+
+/// The handshake failed. `alert` is the code for CONNECTION_CLOSE 0x100 + alert (RFC 9001 §4.8).
+pub struct QuicTlsFailed { pub alert: u8, pub error: Error }
+
+priv linear enum QuicSide {
+    Client { hs: TlsHandshake }
+    Server { hs: ServerHandshake }
+    Over
+}
+
+/// One side of a QUIC handshake. End it with `free`.
+pub struct QuicTls {
+    priv side: QuicSide
+    /// Handshake messages to send, per level.
+    priv initial: std.bytes.Bytes
+    priv handshake: std.bytes.Bytes
+    priv got_initial: std.bytes.Bytes
+    priv got_handshake: std.bytes.Bytes
+    priv has_hs: bool
+    priv has_app: bool
+    priv hs_keys: QuicSecrets
+    priv app_keys: QuicSecrets
+    priv params: Option<Vec<u8>>
+    priv peer: Option<QuicPeer>
+}
+
+priv fn quic_new(move side: QuicSide) -> QuicTls {
+    QuicTls {
+        side, initial: std.bytes.Bytes.new(), handshake: std.bytes.Bytes.new(), got_initial: std.bytes.Bytes.new(), got_handshake: std.bytes.Bytes.new(),
+        has_hs: false, has_app: false, hs_keys: quic_no_secrets(), app_keys: quic_no_secrets(), params: .None, peer: .None,
+    }
+}
+
+/// Starts a client: its ClientHello is at once in `take(.Initial)`. `params` are the encoded transport parameters.
+pub fn Client.quic(c: Client, seed: [u8; 32], now: std.time.Timestamp, move params: Vec<u8>) -> QuicTls fails { QuicTlsFailed } {
+    let hs = TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg: hs_share_config(c.cfg), seed, now, quic: .Some(params) } } }
+    let q = quic_new(.Client { hs })
+    let started: Result<(), QuicTlsFailed> = try { .Ok(quic_run(mut q, .Initial, "")?) } catch { err => .Err(err) }
+    match started {
+        .Ok(_) => q
+        .Err(failed) => {
+            q.free()
+            fail failed
+        }
+    }
+}
+
+/// Starts a server, which waits for a ClientHello.
+pub fn TlsServer.quic(s: TlsServer, seed: [u8; 32], now: std.time.Timestamp, move params: Vec<u8>) -> QuicTls {
+    quic_new(.Server { hs: ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello {
+        cfg: std.sync.Shared.share<SharedServerConfig>(s.cfg), seed, now, inbox: std.bytes.Bytes.new(), retry: Option.None,
+        quic: .Some(params), early_data: false, early_left: 0, idle: 0,
+    } } } })
+}
+
+/// Hands over the next bytes of a level's CRYPTO stream, in order.
+pub fn QuicTls.feed(mut q: QuicTls, level: QuicLevel, data: [u8]) fails { QuicTlsFailed } { quic_run(mut q, level, data)? }
+
+/// The handshake messages written since the last call, for the level's CRYPTO stream.
+pub fn QuicTls.take(mut q: QuicTls, level: QuicLevel) -> Vec<u8> {
+    match level {
+        .Initial => std.mem.replace<std.bytes.Bytes>(mut q.initial, std.bytes.Bytes.new()).into_vec()
+        .Handshake => std.mem.replace<std.bytes.Bytes>(mut q.handshake, std.bytes.Bytes.new()).into_vec()
+    }
+}
+
+/// The secrets of Handshake packets, once ServerHello is known.
+pub fn QuicTls.handshake_secrets(q: QuicTls) -> Option<QuicSecrets> { if q.has_hs { .Some(q.hs_keys) } else { .None } }
+
+/// The secrets of 1-RTT packets. A server has them before the client's Finished.
+pub fn QuicTls.application_secrets(q: QuicTls) -> Option<QuicSecrets> { if q.has_app { .Some(q.app_keys) } else { .None } }
+
+/// The peer's encoded transport parameters. Until `peer` answers they are not authenticated.
+pub fn QuicTls.params(q: QuicTls) -> Option<Vec<u8>> { q.params.clone() }
+
+/// What was agreed, once the handshake is complete (RFC 9001 §4.1.1).
+pub fn QuicTls.peer(q: QuicTls) -> Option<QuicPeer> { q.peer.clone() }
+
+/// Wipes and ends the handshake at any point.
+pub fn QuicTls.free(move q: QuicTls) {
+    quic_wipe(mut q.hs_keys)
+    quic_wipe(mut q.app_keys)
+    let QuicTls { side, .. } = q
+    quic_end(move side)
+}
+
+priv fn quic_end(move side: QuicSide) {
+    match side {
+        .Client { hs } => { let _ = hs.abort() }
+        .Server { hs } => { let _ = hs.abort() }
+        .Over => ()
+    }
+}
+
+priv fn quic_put(mut q: QuicTls, move side: QuicSide) { quic_end(std.mem.replace<QuicSide>(mut q.side, move side)) }
+
+priv fn quic_no_secrets() -> QuicSecrets { QuicSecrets { suite: .Aes128GcmSha256, client: [0; 48], server: [0; 48] } }
+
+priv fn quic_wipe(mut s: QuicSecrets) {
+    zeroize_bytes(mut s.client)
+    zeroize_bytes(mut s.server)
+}
+
+/// Steps the handshake one message at a time: a step may change the level.
+priv fn quic_run(mut q: QuicTls, level: QuicLevel, data: [u8]) fails { QuicTlsFailed } {
+    if level is .Initial { q.got_initial.push_bytes(data) } else { q.got_handshake.push_bytes(data) }
+    if q.side is .Client(_) && q.got_initial.is_empty() && data.len == 0 { quic_step(mut q, "")?; return }
+    loop {
+        let at: QuicLevel = if !q.has_hs { .Initial } else { .Handshake }
+        let ready: Option<Vec<u8>> = try {
+            let held: [u8] = if at is .Initial { q.got_initial.view_of() } else { q.got_handshake.view_of() }
+            match handshake_ready(held)? {
+                .Some(n) => .Some(std.slice.to_vec(held[0..n]))
+                .None => .None
+            }
+        } catch { RuleBroken { rule } => fail QuicTlsFailed { alert: rule.alert().code(), error: Error.Protocol { rule, at: .ServerHello } } }
+        let .Some(msg) = ready else { return }
+        if at is .Initial { q.got_initial.consume(msg.len()) } else { q.got_handshake.consume(msg.len()) }
+        if q.side is .Over { fail QuicTlsFailed { alert: 10, error: Error.Protocol { rule: .UnexpectedMessage, at: .Finished } } }
+        let rx = std.bytes.Bytes.new()
+        if at is .Initial {
+            push_plain_record(.Handshake, HS_LEGACY_VERSION, msg, mut rx)
+        } else {
+            for part in quic_parts(msg.len()) {
+                old_header(.ApplicationData, part.1 - part.0 + 1, mut rx)
+                rx.push_bytes(msg[part.0..part.1])
+                rx.push_byte(RecordKind.Handshake.code())
+            }
+        }
+        quic_step(mut q, rx.view_of())?
+    }
+}
+
+priv fn quic_parts(n: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < n {
+        let end = if n - at > RECORD_MAX_PLAIN { at + RECORD_MAX_PLAIN } else { n }
+        out.push((at, end))
+        at = end
+    }
+    out
+}
+
+priv fn quic_step(mut q: QuicTls, records: [u8]) fails { QuicTlsFailed } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(records)
+    let tx = std.bytes.Bytes.new()
+    let side = std.mem.replace<QuicSide>(mut q.side, .Over)
+    match side {
+        .Client { hs } => {
+            let stepped: Result<Progress, Error> = try { .Ok(hs.step(mut rx, mut tx)?) } catch { err => .Err(err) }
+            match stepped {
+                .Err(error) => fail quic_failed(move error)
+                .Ok(.NeedMore { hs: next }) => {
+                    quic_look_client(mut q, next)
+                    quic_put(mut q, .Client { hs: next })
+                }
+                .Ok(.Established { session, peer }) => {
+                    q.app_keys = QuicSecrets { suite: peer.suite, client: session.state.write_secret, server: session.state.read_secret }
+                    q.has_app = true
+                    q.peer = .Some(QuicPeer { suite: peer.suite, group: peer.group, alpn: peer.alpn, cert_der: session.state.peer_cert.clone() })
+                    session.abort()
+                }
+            }
+        }
+        .Server { hs } => {
+            let stepped: Result<ServerProgress, Error> = try { .Ok(hs.step(mut rx, mut tx)?) } catch { err => .Err(err) }
+            match stepped {
+                .Err(error) => fail quic_failed(move error)
+                .Ok(.NeedMore { hs: next }) => {
+                    quic_look_server(mut q, next)
+                    quic_put(mut q, .Server { hs: next })
+                }
+                .Ok(.Established { session, peer }) => {
+                    q.peer = .Some(QuicPeer { suite: peer.suite, group: peer.group, alpn: peer.alpn, cert_der: peer.peer_cert_der })
+                    session.abort()
+                }
+            }
+        }
+        .Over => ()
+    }
+    quic_sort(mut q, tx.view_of())
+}
+
+priv fn quic_failed(move error: Error) -> QuicTlsFailed {
+    let alert: u8 = if error.alert() is .Some(a) { a.code() } else { 80 }
+    QuicTlsFailed { alert, error }
+}
+
+priv fn quic_look_client(mut q: QuicTls, hs: TlsHandshake) {
+    match hs.state {
+        .WaitEncryptedExtensions { flight } | .WaitCertificate { flight } => quic_look_flight(mut q, flight)
+        .WaitCertificateVerify { flight, .. } | .WaitFinished { flight, .. } => quic_look_flight(mut q, flight)
+        _ => ()
+    }
+}
+
+priv fn quic_look_flight(mut q: QuicTls, f: Flight) {
+    if !q.has_hs { q.hs_keys = QuicSecrets { suite: f.suite, client: f.client_secret, server: f.server_secret }; q.has_hs = true }
+    if q.params is .None { q.params = f.peer_transport_params.clone() }
+}
+
+priv fn quic_look_server(mut q: QuicTls, hs: ServerHandshake) {
+    match hs.state {
+        .WaitClientHello { .. } => ()
+        .WaitClientCertificate { flight } | .WaitClientFinished { flight } => quic_look_server_flight(mut q, flight)
+        .WaitClientCertificateVerify { flight, .. } => quic_look_server_flight(mut q, flight)
+    }
+}
+
+priv fn quic_look_server_flight(mut q: QuicTls, f: ServerFlight) {
+    if q.has_hs { return }
+    q.has_hs = true
+    q.has_app = true
+    q.hs_keys = QuicSecrets { suite: f.suite, client: f.client_hs_secret, server: f.server_hs_secret }
+    q.app_keys = QuicSecrets { suite: f.suite, client: f.read_secret, server: f.write_secret }
+    q.params = f.quic.clone()
+}
+
+/// Splits what the handshake wrote into its levels: plain records are Initial, the others Handshake.
+priv fn quic_sort(mut q: QuicTls, tx: [u8]) {
+    let at: u64 = 0
+    while at + RECORD_HEADER_LEN <= tx.len {
+        let end = at + RECORD_HEADER_LEN + be16(tx, at + 3).to_u64()
+        if tx[at] == RecordKind.Handshake.code() {
+            q.initial.push_bytes(tx[at + RECORD_HEADER_LEN..end])
+        } else if tx[at] == RecordKind.ApplicationData.code() && end > at + RECORD_HEADER_LEN {
+            q.handshake.push_bytes(tx[at + RECORD_HEADER_LEN..end - 1])
+        }
+        at = end
+    }
+}
+
+/// HKDF-Expand-Label with an empty context, as QUIC derives its keys (RFC 9001 §5.1).
+pub fn quic_expand(hash: HashAlg, secret: [u8], label: str, mut out: [u8]) { hkdf_expand_label(hash, secret, label, "", mut out) }

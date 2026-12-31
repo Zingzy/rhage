@@ -1,0 +1,749 @@
+/// fork: a TLS 1.2 client (RFC 5246, 5288, 7627, 7905, 8422) on top of this package's TLS 1.3 client.
+///
+/// One ClientHello serves both versions. If ServerHello picks 1.2, `hs_await_hello` hands the handshake over to this file.
+/// The suites are the crypto/tls defaults in Go: ECDHE only; AES-GCM, ChaCha20-Poly1305, and AES-CBC with HMAC-SHA1.
+/// After the handshake the session is an ordinary `Session`: the difference is hidden in `HalfConn`.
+namespace vtls
+
+/// How a record is protected. `New` is TLS 1.3; `Quic` is TLS 1.3 content and its type in the clear (quic.blood).
+@derive(Copy, Eq)
+priv enum RecordStyle { New, Gcm, Chacha, Cbc, Quic }
+
+@derive(Copy)
+priv struct OldSuite { priv code: u16, priv ecdsa: bool, priv hash: HashAlg, priv alg: AeadAlg, priv style: RecordStyle }
+
+priv const OLD_SUITES: [OldSuite; 10] = [
+    OldSuite { code: 0xc02b, ecdsa: true, hash: HashAlg.Sha256, alg: AeadAlg.Aes128Gcm, style: RecordStyle.Gcm },
+    OldSuite { code: 0xc02f, ecdsa: false, hash: HashAlg.Sha256, alg: AeadAlg.Aes128Gcm, style: RecordStyle.Gcm },
+    OldSuite { code: 0xc02c, ecdsa: true, hash: HashAlg.Sha384, alg: AeadAlg.Aes256Gcm, style: RecordStyle.Gcm },
+    OldSuite { code: 0xc030, ecdsa: false, hash: HashAlg.Sha384, alg: AeadAlg.Aes256Gcm, style: RecordStyle.Gcm },
+    OldSuite { code: 0xcca9, ecdsa: true, hash: HashAlg.Sha256, alg: AeadAlg.ChaCha20Poly1305, style: RecordStyle.Chacha },
+    OldSuite { code: 0xcca8, ecdsa: false, hash: HashAlg.Sha256, alg: AeadAlg.ChaCha20Poly1305, style: RecordStyle.Chacha },
+    OldSuite { code: 0xc009, ecdsa: true, hash: HashAlg.Sha256, alg: AeadAlg.Aes128Gcm, style: RecordStyle.Cbc },
+    OldSuite { code: 0xc013, ecdsa: false, hash: HashAlg.Sha256, alg: AeadAlg.Aes128Gcm, style: RecordStyle.Cbc },
+    OldSuite { code: 0xc00a, ecdsa: true, hash: HashAlg.Sha256, alg: AeadAlg.Aes256Gcm, style: RecordStyle.Cbc },
+    OldSuite { code: 0xc014, ecdsa: false, hash: HashAlg.Sha256, alg: AeadAlg.Aes256Gcm, style: RecordStyle.Cbc },
+]
+
+/// The server aborted the handshake.
+priv struct OldAlert { priv code: u8 }
+
+priv const OLD_MAC_LEN: u64 = 20
+priv const OLD_FINISHED_LEN: u64 = 16
+/// The server cannot legitimately send more than this in the plaintext part of the handshake.
+priv const OLD_FLIGHT_MAX: u64 = 262144
+
+/// ClientHello extensions only a TLS 1.2 server needs: ec_point_formats, extended_master_secret, renegotiation_info.
+priv const OLD_EXTENSIONS: [u8; 15] = [0, 11, 0, 2, 1, 0, 0, 23, 0, 0, 0xff, 1, 0, 1, 0]
+
+/// The client is waiting for the server's Finished: the keys are derived and its own messages are sent.
+priv struct OldFinish {
+    priv read: HalfConn
+    priv write: HalfConn
+    priv master: [u8; 48]
+    priv hash: HashAlg
+    priv transcript: std.bytes.Bytes
+    priv inbox: std.bytes.Bytes
+    /// The server has already changed ciphers.
+    priv sealed: bool
+    priv peer: PeerInfo
+}
+
+// --- PRF and keys (RFC 5246, 5, 6.3, 8.1) ---
+
+priv fn old_prf(hash: HashAlg, secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    let n: u64 = hash.len()
+    let tail = std.bytes.Bytes.new()
+    tail.push_str(label)
+    tail.push_bytes(seed)
+    let a: [u8; 64] = [0; 64]
+    hmac_into(hash, secret, tail.view_of(), mut a[0..n])
+    let at: u64 = 0
+    while at < out.len {
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(a[0..n])
+        input.push_bytes(tail.view_of())
+        let block: [u8; 64] = [0; 64]
+        hmac_into(hash, secret, input.view_of(), mut block[0..n])
+        let take: u64 = std.num.min<u64>(n, out.len - at)
+        let _ = std.slice.copy_bytes(mut out[at..at + take], block[0..take])
+        at += take
+        let next: [u8; 64] = [0; 64]
+        hmac_into(hash, secret, a[0..n], mut next[0..n])
+        a = next
+    }
+    zeroize_bytes(mut a)
+}
+
+/// The PRF over the hash of the whole handshake: the extended master secret and both Finished messages.
+priv fn old_prf_hash(hash: HashAlg, secret: [u8], label: str, transcript: [u8], mut out: [u8]) {
+    let digest: [u8; 64] = [0; 64]
+    hash_into(hash, transcript, mut digest[0..hash.len()])
+    old_prf(hash, secret, label, digest[0..hash.len()], mut out)
+}
+
+priv fn old_finished(f: OldFinish, label: str) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    out[0] = HS_FINISHED
+    out[3] = 12
+    old_prf_hash(f.hash, f.master, label, f.transcript.view_of(), mut out[4..16])
+    out
+}
+
+priv fn old_half(suite: OldSuite, key: [u8], mac: [u8], iv: [u8]) -> HalfConn {
+    let h = HalfConn { key: aead_slot(suite.alg), iv: [0; 12], seq: 0, style: suite.style, cbc: [] }
+    aead_refill(mut h.key, key)
+    let _ = std.slice.copy_bytes(mut h.iv[0..iv.len], iv)
+    if suite.style is .Cbc {
+        for b in mac { h.cbc.push(b) }
+        aes_expand(key, mut h.cbc)
+    }
+    h
+}
+
+// --- Records (RFC 5246, 6.2) ---
+
+/// Record number, type, version and plaintext length: what both the AEAD and the HMAC authenticate.
+priv fn old_aad(seq: u64, kind: RecordKind, len: u64) -> [u8; 13] {
+    let out: [u8; 13] = [0; 13]
+    std.bytes.store_u64_be_slice(mut out, 0, seq)
+    out[8] = kind.code()
+    out[9] = 3
+    out[10] = 3
+    out[11] = (len >> 8).to_u8()
+    out[12] = (len & 0xff).to_u8()
+    out
+}
+
+priv fn old_nonce(h: HalfConn, explicit: [u8]) -> [u8; 12] {
+    if h.style is .Chacha { return h.nonce() }
+    let n: [u8; 12] = h.iv
+    let _ = std.slice.copy_bytes(mut n[4..12], explicit)
+    n
+}
+
+priv fn old_header(kind: RecordKind, len: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(kind.code())
+    push_be16(mut out, HS_LEGACY_VERSION)
+    push_be16(mut out, len.to_u16())
+}
+
+priv fn old_seal(mut h: HalfConn, kind: RecordKind, head: [u8], body: [u8], mut out: std.bytes.Bytes) {
+    rec_seq_ok(h.seq < std.u64.MAX)
+    let n: u64 = head.len + body.len
+    let aad = old_aad(h.seq, kind, n)
+    match h.style {
+        .Quic => {
+            old_header(.ApplicationData, n + 1, mut out)
+            out.push_bytes(head)
+            out.push_bytes(body)
+            out.push_byte(kind.code())
+        }
+        .Cbc => old_seal_cbc(h, kind, aad, head, body, mut out)
+        _ => {
+            let explicit: [u8; 8] = [0; 8]
+            std.bytes.store_u64_be_slice(mut explicit, 0, h.seq)
+            let shown: u64 = if h.style is .Gcm { 8 } else { 0 }
+            old_header(kind, shown + n + AEAD_TAG_LEN, mut out)
+            out.push_bytes(explicit[0..shown])
+            let nonce = old_nonce(h, explicit)
+            aead_seal_spans(h.key, nonce, aad, head, body, "", mut out)
+        }
+    }
+    h.seq = h.seq + 1
+}
+
+priv fn old_open(mut h: HalfConn, record: [u8], mut plain: std.bytes.Bytes) -> RecordKind fails { RuleBroken } {
+    if h.seq == std.u64.MAX { fail RuleBroken { rule: Rule.SeqOverflow } }
+    let kind: RecordKind = RecordKind.from_code(record[0]) ?? fail RuleBroken { rule: Rule.BadRecord }
+    let body: [u8] = record[RECORD_HEADER_LEN..record.len]
+    let shown: u64 = if h.style is .Gcm { 8 } else { 0 }
+    if h.style is .Quic {
+        if !(kind is .ApplicationData) || body.len < 2 { fail RuleBroken { rule: Rule.BadRecord } }
+        plain.push_bytes(body[0..body.len - 1])
+        h.seq = h.seq + 1
+        return RecordKind.from_code(body[body.len - 1]) ?? fail RuleBroken { rule: Rule.BadRecord }
+    }
+    match h.style {
+        .Cbc => old_open_cbc(h, kind, body, mut plain)?
+        _ => {
+            if body.len < shown + AEAD_TAG_LEN { fail RuleBroken { rule: Rule.BadRecordMac } }
+            let n: u64 = body.len - shown - AEAD_TAG_LEN
+            if n > RECORD_MAX_PLAIN { fail RuleBroken { rule: Rule.RecordOverflow } }
+            let nonce = old_nonce(h, body[0..shown])
+            try { h.key.open(nonce, old_aad(h.seq, kind, n), body[shown..body.len], mut plain)? } catch {
+                BadTag { .. } => fail RuleBroken { rule: Rule.BadRecordMac }
+            }
+        }
+    }
+    h.seq = h.seq + 1
+    kind
+}
+
+/// IV || AES-CBC(data || HMAC || padding) (RFC 5246, 6.2.3.2). The HMAC is computed right in `out`: `Session.seal` does not allocate.
+priv fn old_seal_cbc(h: HalfConn, kind: RecordKind, aad: [u8; 13], head: [u8], body: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = head.len + body.len
+    let pad: u64 = 16 - (n + OLD_MAC_LEN) % 16
+    let total: u64 = n + OLD_MAC_LEN + pad
+    old_header(kind, 16 + total, mut out)
+    let mac_key: [u8] = h.cbc[0..OLD_MAC_LEN]
+    // The IV must be unpredictable: an HMAC of the record number under a key known only to the two sides.
+    let iv = std.crypto.hmac_sha1(mac_key, aad[0..9])
+    out.push_bytes(iv[0..16])
+    let at: u64 = out.len()
+    out.push_bytes(aad)
+    out.push_bytes(head)
+    out.push_bytes(body)
+    let mac = std.crypto.hmac_sha1(mac_key, out.view_range(at, out.len()))
+    out.copy_within(at, at + 13, n)
+    out.truncate(at + n)
+    out.push_bytes(mac)
+    for _ in 0..pad { out.push_byte((pad - 1).to_u8()) }
+    let keys: [u8] = h.cbc[OLD_MAC_LEN..h.cbc.len()]
+    let last: [u8; 16] = array16(iv[0..16])
+    for b in 0..total / 16 {
+        let from: u64 = at + b * 16
+        for i in 0..16u64 { last[i] = last[i] ^ out.byte(from + i) }
+        aes_encrypt(keys, mut last)
+        for i in 0..16u64 { out.set(from + i, last[i]) }
+    }
+}
+
+priv fn old_open_cbc(h: HalfConn, kind: RecordKind, body: [u8], mut plain: std.bytes.Bytes) fails { RuleBroken } {
+    if body.len < 48 || body.len % 16 != 0 { fail RuleBroken { rule: Rule.BadRecordMac } }
+    let mark: u64 = plain.len()
+    let keys: [u8] = h.cbc[OLD_MAC_LEN..h.cbc.len()]
+    for b in 1..body.len / 16 {
+        let block: [u8; 16] = array16(body[b * 16..b * 16 + 16])
+        aes_decrypt(keys, mut block)
+        for i in 0..16u64 { block[i] = block[i] ^ body[b * 16 - 16 + i] }
+        plain.push_bytes(block)
+    }
+    let total: u64 = body.len - 16
+    // Padding and HMAC failures give the same error but take different time: a Lucky Thirteen side channel.
+    let pad: u64 = plain.byte(mark + total - 1).to_u64() + 1
+    let good = pad + OLD_MAC_LEN <= total
+    if good { for i in 0..pad { good = good && plain.byte(mark + total - 1 - i).to_u64() + 1 == pad } }
+    let n: u64 = if good { total - pad - OLD_MAC_LEN } else { 0 }
+    let signed = std.bytes.Bytes.with_capacity(13 + n)
+    signed.push_bytes(old_aad(h.seq, kind, n))
+    signed.push_bytes(plain.view_range(mark, mark + n))
+    let mac = std.crypto.hmac_sha1(h.cbc[0..OLD_MAC_LEN], signed.view_of())
+    let same = good && std.crypto.ct_eq(mac, plain.view_range(mark + n, mark + n + OLD_MAC_LEN))
+    plain.truncate_zeroize(mark + n)
+    if !same {
+        plain.truncate_zeroize(mark)
+        fail RuleBroken { rule: Rule.BadRecordMac }
+    }
+    if n > RECORD_MAX_PLAIN {
+        plain.truncate_zeroize(mark)
+        fail RuleBroken { rule: Rule.RecordOverflow }
+    }
+}
+
+priv fn array16(src: [u8]) -> [u8; 16] requires src.len == 16 {
+    let out: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut out, src)
+    out
+}
+
+// --- Handshake (RFC 5246, 7.4) ---
+
+/// ServerHello picked TLS 1.2: version 0x0303, not a HelloRetryRequest, and no supported_versions.
+priv fn hs_is_old(msg: [u8]) -> bool fails { RuleBroken } {
+    let r = hs_body(msg)
+    if hs_u16(mut r, msg)? != HS_LEGACY_VERSION { return false }
+    let random = hs_take(mut r, 32)?
+    if hs_is_random(msg, random, HS_RETRY_RANDOM) || hs_downgraded(msg, random) { return false }
+    let _ = hs_vec(mut r, msg, 1)?
+    let _ = hs_take(mut r, 3)?
+    if r.at == r.end { return true }
+    let exts = hs_vec(mut r, msg, 2)?
+    while exts.at < exts.end {
+        let ty = hs_u16(mut exts, msg)?
+        let _ = hs_vec(mut exts, msg, 2)?
+        if ty == hs_ext_code(.SupportedVersions) { return false }
+    }
+    true
+}
+
+/// Accumulates the plaintext part of the server's reply until ServerHelloDone arrives.
+priv fn old_await_flight(move st: HelloSent, mut rx: std.bytes.Bytes, start: u64, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    let at: u64 = start
+    defer { if at > 0u64 { rx.consume(at) } }
+    let made: Result<Option<OldFinish>, Error> = try {
+        .Ok(old_flight(mut st, rx, mut at, mut tx)?)
+    } catch {
+        RuleBroken { rule } => .Err(Error.Protocol { rule, at: Phase.Certificate })
+        CertRejected { fault, depth } => .Err(Error.Cert { fault, depth })
+        OldAlert { code } => .Err(Error.Alert { code, at: Phase.Certificate })
+    }
+    match move made {
+        .Ok(.None) => .NeedMore { hs: TlsHandshake { state: HandshakeState.OldFlight { sent: st } } }
+        .Ok(.Some(finish)) => {
+            let _ = hs_end_sent(move st)
+            let next = at
+            at = 0
+            old_await_finished(move finish, mut rx, next, mut tx)?
+        }
+        .Err(error) => {
+            hs_answer_plain(error, mut tx)
+            let _ = hs_end_sent(move st)
+            fail error
+        }
+    }
+}
+
+priv fn old_flight(mut st: HelloSent, rx: std.bytes.Bytes, mut at: u64, mut tx: std.bytes.Bytes) -> Option<OldFinish> fails { RuleBroken, CertRejected, OldAlert } {
+    while !old_flight_whole(st.inbox.view_of())? {
+        match record_frame(rx.view_range(at, rx.len()))? {
+            Frame.Partial => return .None
+            Frame.Whole { kind, len } => {
+                let content: [u8] = rx.view_range(at + RECORD_HEADER_LEN, at + RECORD_HEADER_LEN + len)
+                at += RECORD_HEADER_LEN + len
+                match kind {
+                    .Handshake => st.inbox.push_bytes(content)
+                    .Alert => fail OldAlert { code: hs_alert_code(content)? }
+                    _ => fail RuleBroken { rule: Rule.UnexpectedMessage }
+                }
+                if st.inbox.len() > OLD_FLIGHT_MAX { fail RuleBroken { rule: Rule.ChainTooLarge } }
+            }
+        }
+    }
+    let flight = std.mem.replace<std.bytes.Bytes>(mut st.inbox, std.bytes.Bytes.new())
+    .Some(old_answer(mut st, flight.view_of(), mut tx)?)
+}
+
+/// Whether the server's whole reply is in: ServerHelloDone (14) comes last.
+priv fn old_flight_whole(inbox: [u8]) -> bool fails { RuleBroken } {
+    let at: u64 = 0
+    while at < inbox.len {
+        let n: u64 = handshake_ready(inbox[at..inbox.len])? ?? return false
+        if inbox[at] == 14 {
+            if n != 4 || at + n != inbox.len { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            return true
+        }
+        at += n
+    }
+    false
+}
+
+/// The next message of the reply, if it is of the wanted type.
+priv fn old_next(flight: [u8], mut at: u64, kind: u8) -> Option<[u8]> from { flight } fails { RuleBroken } {
+    if at >= flight.len || flight[at] != kind { return .None }
+    let n: u64 = handshake_ready(flight[at..flight.len])? ?? fail RuleBroken { rule: Rule.Decode }
+    let from: u64 = at
+    at += n
+    .Some(flight[from..from + n])
+}
+
+/// Checks the server's reply and writes our half to `tx`: Certificate, ClientKeyExchange, CertificateVerify, Finished.
+priv fn old_answer(mut st: HelloSent, flight: [u8], mut tx: std.bytes.Bytes) -> OldFinish fails { RuleBroken, CertRejected } {
+    let unexpected = RuleBroken { rule: Rule.UnexpectedMessage }
+    let at: u64 = 0
+    let hello: [u8] = old_next(flight, mut at, HS_SERVER_HELLO)? ?? fail unexpected
+    let r = hs_body(hello)
+    let _version = hs_u16(mut r, hello)?
+    let random: u64 = hs_take(mut r, 32)?
+    let server_random: [u8] = hello[random..random + 32]
+    let _session = hs_vec(mut r, hello, 1)?
+    let code = hs_u16(mut r, hello)?
+    let found: Option<OldSuite> = for s in OLD_SUITES { if s.code == code { break .Some(s) } } else { .None }
+    let suite: OldSuite = found ?? fail RuleBroken { rule: Rule.IllegalParameter }
+    if hs_u8(mut r, hello)? != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let extended = false
+    let alpn: Option<str> = .None
+    if r.at < r.end {
+        let exts = hs_vec(mut r, hello, 2)?
+        while exts.at < exts.end {
+            let ty = hs_u16(mut exts, hello)?
+            let body = hs_vec(mut exts, hello, 2)?
+            if ty == 23 { extended = true }
+            if ty == hs_ext_code(.Alpn) { alpn = .Some(st.plan.cfg.alpn[hs_read_alpn(st.plan.cfg, hello, body)?].clone()) }
+        }
+    }
+    hs_done(r)?
+
+    let chain: [u8] = old_next(flight, mut at, HS_CERTIFICATE)? ?? fail unexpected
+    let (leaf, key, not_after, chain_len) = old_certificate(st.plan, chain)?
+    // We did not ask for CertificateStatus (22), but a server that sends it does no harm.
+    let _ = old_next(flight, mut at, 22)?
+    let exchange: [u8] = old_next(flight, mut at, 12)? ?? fail unexpected
+    let client_random: [u8; 32] = seed_bytes(st.plan.seed, "client random")
+    let (group, point) = old_key_exchange(suite, client_random, server_random, exchange, key, leaf)?
+    let asked: Option<[u8]> = old_next(flight, mut at, HS_CERTIFICATE_REQUEST)?
+    if old_next(flight, mut at, 14)? is .None { fail unexpected }
+
+    let log = std.bytes.Bytes.from_vec(std.slice.to_vec(st.transcript.view_of()))
+    log.push_bytes(flight)
+    let mine = std.bytes.Bytes.new()
+    let schemes: Vec<u16> = []
+    if asked is .Some(request) {
+        schemes = old_asked_schemes(request)?
+        old_client_certificate(st.plan.cfg.client_identity, schemes, mut mine)
+    }
+    let scalar: [u8; 96] = [0; 96]
+    hs_private_into(st.plan.seed, group, .Client, mut scalar)
+    mine.push_byte(16)
+    let body = hs_open_len(mut mine, 3)
+    let share = hs_open_len(mut mine, 1)
+    hs_push_share(scalar, group, mut mine)
+    hs_close_len(mut mine, share, 1)
+    hs_close_len(mut mine, body, 3)
+    log.push_bytes(mine.view_of())
+
+    let shared = HsSecret { bytes: [0; 66], len: 0 }
+    try { hs_shared_into(mut scalar, group, point, mut shared)? } catch { err => { hs_secret_wipe(move shared); fail err } }
+    let master: [u8; 48] = [0; 48]
+    if extended {
+        old_prf_hash(suite.hash, shared.bytes[0..shared.len], "extended master secret", log.view_of(), mut master)
+    } else {
+        old_prf(suite.hash, shared.bytes[0..shared.len], "master secret", old_pair(client_random, server_random), mut master)
+    }
+    hs_secret_wipe(move shared)
+    if st.plan.cfg.client_identity is .Some(id) && old_scheme(id, schemes) is .Some(scheme) {
+        let before: u64 = mine.len()
+        old_client_verify(id.key, scheme, log.view_of(), st.plan.seed, mut mine)?
+        log.push_bytes(mine.view_range(before, mine.len()))
+    }
+
+    let mac: u64 = if suite.style is .Cbc { OLD_MAC_LEN } else { 0 }
+    let enc: u64 = suite.alg.key_len()
+    let iv: u64 = match suite.style { .Gcm => 4, .Chacha => 12, _ => 0 }
+    let block: [u8; 128] = [0; 128]
+    let need: u64 = 2 * (mac + enc + iv)
+    old_prf(suite.hash, master, "key expansion", old_pair(server_random, client_random), mut block[0..need])
+    let keys: u64 = 2 * mac
+    let ivs: u64 = keys + 2 * enc
+    let f = OldFinish {
+        write: old_half(suite, block[keys..keys + enc], block[0..mac], block[ivs..ivs + iv]),
+        read: old_half(suite, block[keys + enc..ivs], block[mac..keys], block[ivs + iv..need]),
+        master, hash: suite.hash, transcript: log, inbox: std.bytes.Bytes.new(), sealed: false,
+        peer: PeerInfo {
+            suite: match suite.alg { .Aes128Gcm => .Aes128GcmSha256, .Aes256Gcm => .Aes256GcmSha384, .ChaCha20Poly1305 => .ChaCha20Poly1305Sha256 },
+            group, scheme: SigScheme.RsaPssRsaeSha256, alpn, chain_len, not_after,
+        },
+    }
+    zeroize_bytes(mut block)
+    zeroize_bytes(mut master)
+    push_plain_record(.Handshake, HS_LEGACY_VERSION, mine.view_of(), mut tx)
+    push_dummy_ccs(mut tx)
+    let finished = old_finished(f, "client finished")
+    f.write.seal(.Handshake, finished, mut tx)
+    f.transcript.push_bytes(finished)
+    f
+}
+
+priv fn old_pair(a: [u8], b: [u8]) -> [u8; 64] requires a.len == 32 && b.len == 32 {
+    let out: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut out[0..32], a)
+    let _ = std.slice.copy_bytes(mut out[32..64], b)
+    out
+}
+
+/// Certificate: the leaf, its key, its expiry and the length of the verified chain.
+priv fn old_certificate(plan: HelloPlan, msg: [u8]) -> ([u8], PublicKey, i64, u8) from { msg } fails { RuleBroken, CertRejected } {
+    let r = hs_body(msg)
+    let list = hs_vec(mut r, msg, 3)?
+    hs_done(r)?
+    let certs: Vec<std.bytes.Span> = []
+    while list.at < list.end {
+        if certs.len() >= HS_MAX_CERTS { fail RuleBroken { rule: Rule.ChainTooLarge } }
+        let cert = hs_vec(mut list, msg, 3)?
+        if hs_left(cert) == 0 { fail RuleBroken { rule: Rule.Decode } }
+        certs.push(std.bytes.Span { off: cert.at.to_u32(), len: hs_left(cert).to_u32() })
+    }
+    if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
+    let leaf: [u8] = span_bytes(msg, certs[0])
+    if plan.cfg.accept_any_certificate { return (leaf, hs_unjudged_key(leaf)?, 0, 1) }
+    let v = hs_judge(plan.cfg, plan.now, msg, certs)?
+    if !x509_key_in_bounds(v.leaf.key, leaf.len) { fail RuleBroken { rule: Rule.InternalError } }
+    (leaf, v.leaf.key, v.leaf.not_after, v.chain_len)
+}
+
+/// ServerKeyExchange (RFC 8422, 5.4): the server's group and point, signed with the leaf's key.
+priv fn old_key_exchange(suite: OldSuite, client_random: [u8], server_random: [u8], msg: [u8], key: PublicKey, leaf: [u8]) -> (Group, [u8]) from { msg } fails { RuleBroken } {
+    let r = hs_body(msg)
+    let from: u64 = r.at
+    if hs_u8(mut r, msg)? != 3 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let group = Group.from_code(hs_u16(mut r, msg)?) ?? fail RuleBroken { rule: Rule.IllegalParameter }
+    // The hybrid exists in TLS 1.3 only.
+    if group == .X25519MLKEM768 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let point = hs_vec(mut r, msg, 1)?
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(client_random)
+    signed.push_bytes(server_random)
+    signed.push_bytes(msg[from..r.at])
+    let code = hs_u16(mut r, msg)?
+    let sig = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    let alg: SigAlg = match code {
+        0x0401 => .RsaPkcs1 { hash: .Sha256 }
+        0x0501 => .RsaPkcs1 { hash: .Sha384 }
+        0x0601 => .RsaPkcs1 { hash: .Sha512 }
+        _ => (SigScheme.from_code(code) ?? fail RuleBroken { rule: Rule.BadSignatureScheme }).alg()
+    }
+    // In 1.2 the ECDSA signature hash is not tied to the curve, so only the kind of key is checked.
+    let rsa = key is PublicKey.Rsa
+    if rsa == suite.ecdsa { fail RuleBroken { rule: Rule.BadSignatureScheme } }
+    try { verify_signature(alg, key, leaf, signed.view_of(), msg[sig.at..sig.end])? } catch {
+        BadSignature { .. } => fail RuleBroken { rule: Rule.BadCertificateVerify }
+    }
+    (group, msg[point.at..point.end])
+}
+
+/// The signatures the server accepts from the client's key (CertificateRequest, RFC 5246, 7.4.4).
+priv fn old_asked_schemes(msg: [u8]) -> Vec<u16> fails { RuleBroken } {
+    let r = hs_body(msg)
+    let _types = hs_vec(mut r, msg, 1)?
+    let list = hs_vec(mut r, msg, 2)?
+    let _authorities = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    let out: Vec<u16> = []
+    while list.at < list.end { out.push(hs_u16(mut list, msg)?) }
+    out
+}
+
+/// The first signature in the server's list that the client's key can make.
+priv fn old_scheme(id: ClientIdentity, asked: Vec<u16>) -> Option<u16> {
+    let kind = id.key.kind()
+    for code in asked {
+        if code == 0x0401 && kind is ServerKeyKind.Rsa { form: RsaForm.Rsae } { return .Some(code) }
+        if SigScheme.from_code(code) is .Some(s) && sign_scheme_fits(kind, s) { return .Some(code) }
+    }
+    .None
+}
+
+/// The client's Certificate: empty if there is none or the server would not accept its signature.
+priv fn old_client_certificate(id: Option<ClientIdentity>, asked: Vec<u16>, mut out: std.bytes.Bytes) {
+    out.push_byte(HS_CERTIFICATE)
+    let body = hs_open_len(mut out, 3)
+    let list = hs_open_len(mut out, 3)
+    if id is .Some(own) && old_scheme(own, asked) is .Some(_) {
+        for cert in own.chain {
+            let one = hs_open_len(mut out, 3)
+            out.push_bytes(cert.view_of())
+            hs_close_len(mut out, one, 3)
+        }
+    }
+    hs_close_len(mut out, list, 3)
+    hs_close_len(mut out, body, 3)
+}
+
+priv fn old_client_verify(key: ClientKey, code: u16, log: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { RuleBroken } {
+    out.push_byte(HS_CERTIFICATE_VERIFY)
+    let body = hs_open_len(mut out, 3)
+    push_be16(mut out, code)
+    let sig = hs_open_len(mut out, 2)
+    try {
+        if SigScheme.from_code(code) is .Some(scheme) {
+            sign_scheme_raw_into(key.kind(), key.secret.view_of(), scheme, log, seed, mut out)?
+        } else {
+            out.push_bytes(old_rsa_sign(key.secret.view_of(), log, seed)?)
+        }
+    } catch { BadSignature { .. } => fail RuleBroken { rule: Rule.InternalError } }
+    hs_close_len(mut out, sig, 2)
+    hs_close_len(mut out, body, 3)
+}
+
+/// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017, 8.2.1).
+priv fn old_rsa_sign(secret: [u8], msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    if !rsa_secret_wellformed(secret) { fail BadSignature {} }
+    let k: u64 = rsa_secret_k(secret)
+    let em: [u8; 512] = [0xff; 512]
+    if k > em.len || k < 62 { fail BadSignature {} }
+    let digest: [u8; 32] = [0; 32]
+    hash_into(.Sha256, msg, mut digest)
+    let info: [u8; 19] = rsa_digest_info(.Sha256)
+    em[0] = 0
+    em[1] = 1
+    em[k - 52] = 0
+    let _ = std.slice.copy_bytes(mut em[k - 51..k - 32], info)
+    let _ = std.slice.copy_bytes(mut em[k - 32..k], digest)
+    rsa_crt_sign(secret, em[0..k], seed)?
+}
+
+/// Waits for the server's ChangeCipherSpec and Finished.
+priv fn old_await_finished(move f: OldFinish, mut rx: std.bytes.Bytes, start: u64, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    let at: u64 = start
+    defer { if at > 0u64 { rx.consume(at) } }
+    let done: Result<bool, Error> = try { .Ok(old_finish(mut f, rx, mut at)?) } catch {
+        RuleBroken { rule } => .Err(Error.Protocol { rule, at: Phase.Finished })
+        OldAlert { code } => .Err(Error.Alert { code, at: Phase.Finished })
+    }
+    match move done {
+        .Ok(false) => .NeedMore { hs: TlsHandshake { state: HandshakeState.OldFinish { finish: f } } }
+        .Ok(true) => {
+            let OldFinish { read, write, master, peer, .. } = move f
+            zeroize_bytes(mut master)
+            .Established {
+                session: hs_established(TrafficState {
+                    suite: peer.suite, role: .Client, read, write, read_secret: [0; 48], write_secret: [0; 48],
+                    inbox: std.bytes.Bytes.new(), peer_closed: false, peer_cert: .None, idle: 0,
+                }),
+                peer,
+            }
+        }
+        .Err(error) => {
+            hs_answer_sealed(mut f.write, error, mut tx)
+            old_end(move f)
+            fail error.clone()
+        }
+    }
+}
+
+priv fn old_end(move f: OldFinish) {
+    let OldFinish { read, write, master, .. } = move f
+    zeroize_bytes(mut master)
+    read.wipe()
+    write.wipe()
+}
+
+/// Whether the server's Finished has arrived; fails if it is invalid.
+priv fn old_finish(mut f: OldFinish, rx: std.bytes.Bytes, mut at: u64) -> bool fails { RuleBroken, OldAlert } {
+    loop {
+        match record_frame(rx.view_range(at, rx.len()))? {
+            Frame.Partial => return false
+            Frame.Whole { kind, len } => {
+                let record: [u8] = rx.view_range(at, at + RECORD_HEADER_LEN + len)
+                let content: [u8] = record[RECORD_HEADER_LEN..record.len]
+                at += record.len
+                if kind is .ChangeCipherSpec {
+                    if f.sealed || len != 1 || content[0] != 1 || f.inbox.len() != 0 { fail RuleBroken { rule: Rule.BadChangeCipherSpec } }
+                    f.sealed = true
+                    continue
+                }
+                let plain = std.bytes.Bytes.new()
+                if f.sealed {
+                    let _ = f.read.open(record, mut plain)?
+                } else {
+                    plain.push_bytes(content)
+                }
+                if kind is .Alert { fail OldAlert { code: hs_alert_code(plain.view_of())? } }
+                if !(kind is .Handshake) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                f.inbox.push_bytes(plain.view_of())
+                let n: u64 = handshake_ready(f.inbox.view_of())? ?? continue
+                if !f.sealed {
+                    // Only NewSessionTicket may come before the cipher change. Sessions are not resumed; only the hash needs the ticket.
+                    if f.inbox.byte(0) != HS_NEW_SESSION_TICKET || n != f.inbox.len() { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                    f.transcript.push_bytes(f.inbox.view_of())
+                    f.inbox.clear()
+                    continue
+                }
+                let want = old_finished(f, "server finished")
+                if !std.crypto.ct_eq(want, f.inbox.view_of()) { fail RuleBroken { rule: Rule.BadFinished } }
+                return true
+            }
+        }
+    }
+}
+
+// --- AES for CBC (FIPS 197) ---
+
+/// Plain bytewise AES with a substitution table: std exposes AES only inside GCM. Meant for servers with nothing newer than CBC,
+/// and not protected against timing attacks by a neighbour on the same machine.
+/// The key is expanded once, 16 bytes per round: sealing a record must not allocate.
+priv const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+priv const AES_BACK: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+]
+
+@inline
+@overflow(wrap)
+priv fn aes_double(x: u8) -> u8 { (x << 1) ^ (if x >= 0x80 { 0x1bu8 } else { 0u8 }) }
+
+priv fn aes_expand(key: [u8], mut out: Vec<u8>) {
+    let size: u64 = key.len
+    let rounds: u64 = size / 4 + 6
+    let words: Vec<u8> = Vec.with_capacity(16 * (rounds + 1))
+    for b in key { words.push(b) }
+    let rcon: u8 = 1
+    while words.len() < 16 * (rounds + 1) {
+        let n: u64 = words.len()
+        let t: [u8; 4] = [words[n - 4], words[n - 3], words[n - 2], words[n - 1]]
+        if n % size == 0 {
+            t = [AES_SBOX[t[1].to_u64()] ^ rcon, AES_SBOX[t[2].to_u64()], AES_SBOX[t[3].to_u64()], AES_SBOX[t[0].to_u64()]]
+            rcon = aes_double(rcon)
+        } else if size == 32 && n % size == 16 {
+            t = [AES_SBOX[t[0].to_u64()], AES_SBOX[t[1].to_u64()], AES_SBOX[t[2].to_u64()], AES_SBOX[t[3].to_u64()]]
+        }
+        for i in 0..4u64 { words.push(words[n - size + i] ^ t[i]) }
+    }
+    for b in words { out.push(b) }
+}
+
+priv fn aes_add(keys: [u8], round: u64, mut b: [u8; 16]) {
+    for i in 0..16u64 { b[i] = b[i] ^ keys[16 * round + i] }
+}
+
+priv fn aes_encrypt(keys: [u8], mut b: [u8; 16]) {
+    let rounds: u64 = keys.len / 16 - 1
+    aes_add(keys, 0, mut b)
+    for round in 1..rounds + 1 {
+        let s: [u8; 16] = [0; 16]
+        for i in 0..16u64 { s[i] = AES_SBOX[b[(i + 4 * (i % 4)) % 16].to_u64()] }
+        if round < rounds {
+            for c in 0..4u64 {
+                let a: [u8; 4] = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]]
+                let all: u8 = a[0] ^ a[1] ^ a[2] ^ a[3]
+                for i in 0..4u64 { s[4 * c + i] = a[i] ^ all ^ aes_double(a[i] ^ a[(i + 1) % 4]) }
+            }
+        }
+        b = s
+        aes_add(keys, round, mut b)
+    }
+}
+
+priv fn aes_decrypt(keys: [u8], mut b: [u8; 16]) {
+    let rounds: u64 = keys.len / 16 - 1
+    aes_add(keys, rounds, mut b)
+    for left in 0..rounds {
+        let round: u64 = rounds - 1 - left
+        let s: [u8; 16] = [0; 16]
+        for i in 0..16u64 { s[(i + 4 * (i % 4)) % 16] = AES_BACK[b[i].to_u64()] }
+        aes_add(keys, round, mut s)
+        if round > 0 {
+            for c in 0..4u64 {
+                // The inverse MixColumns is the forward one after a correction by 4·(a0^a2) and 4·(a1^a3).
+                let u: u8 = aes_double(aes_double(s[4 * c] ^ s[4 * c + 2]))
+                let v: u8 = aes_double(aes_double(s[4 * c + 1] ^ s[4 * c + 3]))
+                let a: [u8; 4] = [s[4 * c] ^ u, s[4 * c + 1] ^ v, s[4 * c + 2] ^ u, s[4 * c + 3] ^ v]
+                let all: u8 = a[0] ^ a[1] ^ a[2] ^ a[3]
+                for i in 0..4u64 { s[4 * c + i] = a[i] ^ all ^ aes_double(a[i] ^ a[(i + 1) % 4]) }
+            }
+        }
+        b = s
+    }
+}

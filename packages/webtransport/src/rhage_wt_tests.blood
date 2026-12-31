@@ -1,0 +1,1018 @@
+namespace rhage_webtransport
+
+@derive(Copy)
+priv struct TestFail {}
+
+priv fn test_seed(fill: u8) -> [u8; 32] {
+    [fill; 32]
+}
+
+test "cert generates valid 13-day ECDSA P-256 self-signed leaf with SANs and SHA-256 hash" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let cert = generate_wt_cert(WT_DEFAULT_CERT_VALIDITY_NS, ["example.local", "10.0.0.1"])?
+        assert(cert.cert_der.len() > 200)
+        assert(cert.hash_hex.len() == 64)
+        assert(cert.hash_base64.len() == 44)
+        let span_ns = cert.not_after.ns - cert.not_before.ns
+        assert(span_ns == WT_DEFAULT_CERT_VALIDITY_NS)
+        assert(span_ns <= WT_MAX_CERT_VALIDITY_NS)
+        let parsed = vtls.Cert.parse(cert.cert_der.view_of())?
+        assert(!parsed.ca)
+        assert(parsed.san is .Some(_))
+        assert(parsed.not_after - parsed.not_before == 13 * 86400)
+        let expected_hash: [u8; 32] = [0; 32]
+        vtls.hash_into(vtls.HashAlg.Sha256, cert.cert_der.view_of(), mut expected_hash)
+        assert(cert.hash == expected_hash)
+        assert(cert.expires_at.ends_with("Z"))
+        let srv_tls = cert.to_tls_server(["h3"])?
+        srv_tls.close()
+        cert.wipe()
+    }
+}
+
+test "STUN RFC 5389 IPv4 and IPv6 roundtrip and RFC 7983 demux" {
+    let tx: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let req = encode_stun_binding_request(tx)
+    assert(req.len == 20)
+    assert(is_stun_packet(req))
+    let parsed_req = parse_stun_message(req)?
+    assert(parsed_req.msg_type == STUN_TYPE_BINDING_REQUEST)
+    assert(parsed_req.tx_id == tx)
+    assert(parsed_req.mapped is .None)
+
+    let v4 = std.sys.SocketAddr.parse_ip("198.51.100.42", 49152)?
+    let resp4 = encode_stun_binding_response(tx, v4)
+    assert(is_stun_packet(resp4.view_of()))
+    let p4 = parse_stun_message(resp4.view_of())?
+    assert(p4.msg_type == STUN_TYPE_BINDING_SUCCESS)
+    assert(p4.tx_id == tx)
+    let .Some(m4) = p4.mapped else { fail TestFail {} }
+    assert(m4.text() == v4.text())
+
+    let resp4m = encode_stun_binding_response_mapped(tx, v4)
+    let p4m = parse_stun_message(resp4m.view_of())?
+    let .Some(m4m) = p4m.mapped else { fail TestFail {} }
+    assert(m4m.text() == v4.text())
+
+    let v6 = std.sys.SocketAddr.parse_ip("2001:db8::cafe:1234", 55123)?
+    let resp6 = encode_stun_binding_response(tx, v6)
+    assert(is_stun_packet(resp6.view_of()))
+    let p6 = parse_stun_message(resp6.view_of())?
+    let .Some(m6) = p6.mapped else { fail TestFail {} }
+    assert(m6.text() == v6.text())
+
+    let quic_short: [u8; 24] = [0x40; 24]
+    let quic_long: [u8; 24] = [0xc0; 24]
+    assert(!is_stun_packet(quic_short))
+    assert(!is_stun_packet(quic_long))
+    assert(!is_stun_packet(req[0..12]))
+}
+
+test "STUN demux NAT classification and punch probes" {
+    provide { std.sys.Random.Live } {
+        let d = StunDemux.new()
+        let peer4 = std.sys.SocketAddr.parse_ip("127.0.0.1", 40000)?
+        let tx = new_stun_tx_id()?
+        let req = encode_stun_binding_request(tx)
+        let .Some(reply) = d.handle_packet(req, peer4, 1000) else { fail TestFail {} }
+        let parsed = parse_stun_message(reply.view_of())?
+        let .Some(mapped) = parsed.mapped else { fail TestFail {} }
+        assert(mapped.text() == peer4.text())
+        assert(d.stats.stun_requests_replied == 1)
+
+        d.register_probe(tx, "stun.example:3478", 1_000_000)
+        assert(d.handle_packet(reply.view_of(), peer4, 6_000_000) is .None)
+        assert(d.stats.stun_responses_matched == 1)
+        assert(d.stun_rtt_ms == 5.0)
+
+        let probes = d.build_punch_probes(peer4, 5)?
+        assert(probes.len() == 5)
+        assert(d.stats.punch_probes_sent == 5)
+
+        let multi = std.sys.SocketAddr.parse_ip("224.0.0.1", 1234)?
+        assert(!is_allowed_punch_peer(multi))
+
+        let sym = classify_nat([
+            StunProbeResult { server: "a", mapped_addr: .Some(std.sys.SocketAddr.parse_ip("203.0.113.1", 1000)?), rtt_ms: 12.0 },
+            StunProbeResult { server: "b", mapped_addr: .Some(std.sys.SocketAddr.parse_ip("203.0.113.1", 2000)?), rtt_ms: 9.0 },
+        ], 18775)
+        assert(sym.nat_type == .Symmetric)
+
+        let eim = classify_nat([
+            StunProbeResult { server: "a", mapped_addr: .Some(std.sys.SocketAddr.parse_ip("203.0.113.1", 40000)?), rtt_ms: 12.0 },
+            StunProbeResult { server: "b", mapped_addr: .Some(std.sys.SocketAddr.parse_ip("203.0.113.1", 40000)?), rtt_ms: 8.0 },
+        ], 18775)
+        assert(eim.nat_type == .EndpointIndependent)
+    }
+}
+
+test "dual-stack UDP batch send and recv over IPv4 and IPv6 loopback" {
+    provide { UdpBatchSys } {
+        let a = DualStackUdp.bind("127.0.0.1", "::1", 0, true, UDP_DEFAULT_BUF_BYTES)?
+        defer a.close()
+        let b = DualStackUdp.bind("127.0.0.1", "::1", 0, true, UDP_DEFAULT_BUF_BYTES)?
+        defer b.close()
+        assert(a.port > 0)
+        assert(b.port > 0)
+
+        let dst4 = std.sys.SocketAddr.parse_ip("127.0.0.1", b.port)?
+        let tx = UdpTxBatch.new()
+        for i in 0..8u64 {
+            assert(tx.push(dst4, "pkt-$i-payload"))
+        }
+        assert(a.send_batch(0, tx) == 8)
+        let rx = UdpRxBatch.new(16)
+        let got: u64 = 0
+        for _ in 0..50 {
+            got += b.recv_batch(0, mut rx, 16)
+            if got >= 8 { break }
+        }
+        assert(got == 8)
+        let p0 = rx.packet_bytes(0)
+        assert(p0.len > 0)
+        let .Some(from0) = rx.packet_addr(0) else { fail TestFail {} }
+        assert(from0.port() == a.port)
+
+        if a.has_v6 && b.has_v6 {
+            let dst6 = std.sys.SocketAddr.parse_ip("::1", b.port)?
+            tx.clear()
+            for i in 0..4u64 {
+                assert(tx.push(dst6, "v6-$i"))
+            }
+            assert(a.send_batch(1, tx) == 4)
+            let got6: u64 = 0
+            for _ in 0..50 {
+                got6 += b.recv_batch(1, mut rx, 16)
+                if got6 >= 4 { break }
+            }
+            assert(got6 == 4)
+            let .Some(from6) = rx.packet_addr(0) else { fail TestFail {} }
+            assert(from6.is_v6())
+            assert(from6.port() == a.port)
+        }
+    }
+}
+
+priv fn flush_client(mut cli: h3link.Link, udp: DualStackUdp, sock: u32, now: u64) needs { UdpBatchSys } {
+    let out = std.bytes.Bytes.new()
+    let batch = UdpTxBatch.new()
+    loop {
+        out.clear()
+        let .Some(t) = cli.transmit(now, mut out, 16) else { break }
+        let at: u64 = 0
+        while at < out.len() {
+            let end = std.num.min(out.len(), at + t.size)
+            if !batch.push(t.to, out.view_of()[at..end]) {
+                let _ = udp.send_batch(sock, batch)
+                batch.clear()
+                let _ = batch.push(t.to, out.view_of()[at..end])
+            }
+            at = end
+        }
+    }
+    if batch.count > 0 { let _ = udp.send_batch(sock, batch) }
+}
+
+priv fn make_test_client_tls(server_ca_pem: [u8]) -> vtls.Client fails { TestFail } {
+    let roots = vtls.TrustStore.from_pem(server_ca_pem) catch { _ => fail TestFail {} }
+    let sni = vtls.ServerName.parse("localhost") catch { _ => fail TestFail {} }
+    vtls.Client.from_config(vtls.ClientConfig {
+        server_name: sni,
+        roots,
+        alpn: ["h3"],
+    })
+}
+
+priv fn make_test_ca_and_leaf(now: std.time.Timestamp) -> (Vec<u8>, vtls.ServerIdentity) fails { TestFail } {
+    let validity = vtls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 60_000_000_000 },
+        not_after: std.time.Timestamp { ns: now.ns + WT_DEFAULT_CERT_VALIDITY_NS },
+    }
+    let ca_key: [u8; 32] = [0x11; 32]
+    let leaf_key: [u8; 32] = [0x22; 32]
+    let ca_der = vtls.cert_ca_p256(vtls.CertAuthority {
+        common_name: "rhage-test-ca",
+        key: ca_key,
+        serial: [0x01; 16],
+        validity,
+    }) catch { _ => fail TestFail {} }
+    let leaf_der = vtls.cert_leaf_p256("localhost", validity, ca_der.view_of(), ca_key, leaf_key, [0x02; 16]) catch { _ => fail TestFail {} }
+    let key = vtls.ServerKey.p256(leaf_key) catch { _ => fail TestFail {} }
+    let id = vtls.ServerIdentity {
+        chain: [leaf_der],
+        key,
+        names: ["localhost"],
+    }
+    (vtls.cert_pem(ca_der.view_of()), id)
+}
+
+test "end-to-end WebTransport over QUIC/H3 with uni welcome, bidi echo, 1150B FEC datagram, HTTP info, and STUN demux" {
+    provide { UdpBatchSys, std.sys.Clock.Live, std.sys.Random.Live } {
+        let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall()
+        let (ca_pem, leaf_id) = make_test_ca_and_leaf(wall)?
+        let ids = Vec.new_linear<vtls.ServerIdentity>()
+        ids.push_linear(move leaf_id)
+        let srv_tls = vtls.TlsServer.from_config(vtls.ServerConfig {
+            identities: ids,
+            fallback: .Some(0),
+            alpn: ["h3"],
+        })?
+        let srv_udp = DualStackUdp.bind("127.0.0.1", "::1", 0, true, UDP_DEFAULT_BUF_BYTES) catch {
+            e => { srv_tls.close(); fail e }
+        }
+        let cert = generate_wt_cert(WT_DEFAULT_CERT_VALIDITY_NS, []) catch {
+            e => { srv_tls.close(); srv_udp.close(); fail e }
+        }
+        let qcfg = quic.Config {
+            idle_ms: 15000,
+            handshake_ms: 10000,
+            keep_alive_ms: 0,
+            window: 4 * 1024 * 1024,
+            stream_window: 1024 * 1024,
+            send_buffer: 1024 * 1024,
+            streams_bidi: 64,
+            streams_uni: 64,
+            datagrams: true,
+            max_mtu: 1452,
+        }
+        let srv = RhageWTServer {
+            config: RhageWTConfig { port: srv_udp.port, echo_mode: true, send_welcome_uni: true },
+            cert,
+            udp: srv_udp,
+            stun: StunDemux.new(),
+            stats: RhageWTStats { port: srv_udp.port, has_v6: srv_udp.has_v6 },
+            router: quic.Router.new(qcfg, test_seed(0xaa), test_seed(0xbb)),
+            tls: srv_tls,
+            peers: Vec.new_linear<PeerConn>(),
+            rx_batch: UdpRxBatch.new(UDP_MAX_BATCH),
+            tx_v4: UdpTxBatch.new(),
+            tx_v6: UdpTxBatch.new(),
+            tx_scratch: std.bytes.Bytes.with_capacity(65536),
+            events: std.VecDeque.new<RhageWTEvent>(),
+        }
+        defer srv.close()
+
+        let cli_udp = DualStackUdp.bind("127.0.0.1", "::1", 0, true, UDP_DEFAULT_BUF_BYTES)?
+        defer cli_udp.close()
+        let cli_tls = make_test_client_tls(ca_pem.view_of())?
+        let server_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", srv.port()) catch {
+            e => { cli_tls.close(); fail e }
+        }
+        let cli_qconn = quic.Conn.client(cli_tls, qcfg, test_seed(0xcc), 0, server_addr, now, wall) catch {
+            e => { cli_tls.close(); fail e }
+        }
+        cli_tls.close()
+        let cli = h3link.Link.new(move cli_qconn, h3.Config { server: false, datagrams: true, webtransport: true })
+        defer cli.free()
+
+        let cli_rx = UdpRxBatch.new(16)
+        let sent_wt = false
+        let sent_info = false
+        let got_info_200 = false
+        let got_welcome = false
+        let got_bidi_echo = false
+        let got_fec_dgram = false
+        let got_stun_reply = false
+        let sent_stun = false
+        let welcome_buf = std.bytes.Bytes.new()
+        let bidi_buf = std.bytes.Bytes.new()
+        let bidi_stream: Option<u64> = .None
+        let fec_payload = Vec.filled(WT_FEC_DATAGRAM_BYTES, 0x5au8)
+        let info_stream: Option<u64> = .None
+
+        let iter: u64 = 0
+        while iter < 400 && !(got_welcome && got_bidi_echo && got_fec_dgram && got_stun_reply && got_info_200) {
+            iter += 1
+            let t = std.sys.Clock.now()
+            let w = std.sys.Clock.wall()
+            if !sent_wt {
+                if cli.http.peer() is .Some(_) {
+                    let _ = cli.http.connect_session("localhost:${srv.port()}", "/wt", [])?
+                    sent_wt = true
+                }
+            }
+            if !sent_info && cli.http.peer() is .Some(_) {
+                let hs = cli.http.request([
+                    h3.field(":method", "GET"),
+                    h3.field(":scheme", "https"),
+                    h3.field(":authority", "localhost:${srv.port()}"),
+                    h3.field(":path", "/wt-cert-hash"),
+                ], true)?
+                info_stream = .Some(hs)
+                sent_info = true
+            }
+            if !sent_stun && iter == 5 {
+                let tx = encode_stun_binding_request([7; 12])
+                assert(cli_udp.send_one(0, server_addr, tx))
+                sent_stun = true
+            }
+
+            flush_client(mut cli, cli_udp, 0, t)
+            srv.step(t, w)
+            while srv.next_event() is .Some(_) { () }
+
+            let n = cli_udp.recv_batch(0, mut cli_rx, 16)
+            for i in 0..n {
+                let .Some(from) = cli_rx.packet_addr(i) else { continue }
+                let pkt = cli_rx.packet_bytes(i)
+                if is_stun_packet(pkt) {
+                    let sm = parse_stun_message(pkt)?
+                    assert(sm.msg_type == STUN_TYPE_BINDING_SUCCESS)
+                    let .Some(mapped) = sm.mapped else { fail TestFail {} }
+                    assert(mapped.port() == cli_udp.port)
+                    got_stun_reply = true
+                    continue
+                }
+                cli.datagram(0, from, pkt, t)
+            }
+            if t >= cli.wake_at() { cli.wake(t) }
+            while cli.next_event(t) is .Some(ev) {
+                match move ev {
+                    .Headers { stream, fields, .. } => {
+                        if info_stream is .Some(hs) && stream == hs {
+                            if (h3.find_field(fields, ":status") ?? "") == "200" {
+                                got_info_200 = true
+                            }
+                        }
+                    }
+                    .Session { session } => {
+                        let bs = cli.http.open_stream(session, true)?
+                        bidi_stream = .Some(bs)
+                        cli.http.send(bs, "rhage-ctrl-ping", true)?
+                        cli.http.send_datagram(session, fec_payload.view_of())?
+                    }
+                    .Data { stream, bytes } => {
+                        if bidi_stream is .Some(bs) && stream == bs {
+                            bidi_buf.push_bytes(bytes.view_of())
+                        } else if info_stream is .None || stream != (info_stream ?? 99999) {
+                            welcome_buf.push_bytes(bytes.view_of())
+                        }
+                    }
+                    .End { stream } => {
+                        if bidi_stream is .Some(bs) && stream == bs {
+                            if (bidi_buf.to_str() ?? "") == "rhage-ctrl-ping" { got_bidi_echo = true }
+                        } else if (welcome_buf.to_str() ?? "") == "rhage-wt-welcome\n" {
+                            got_welcome = true
+                        }
+                    }
+                    .Datagram { bytes, .. } => {
+                        if bytes.len() == WT_FEC_DATAGRAM_BYTES && bytes[0] == 0x5a && bytes[1149] == 0x5a {
+                            got_fec_dgram = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        assert(got_info_200)
+        assert(got_welcome)
+        assert(got_bidi_echo)
+        assert(got_fec_dgram)
+        assert(got_stun_reply)
+        assert(srv.stats.datagrams_in >= 1)
+        assert(srv.stats.datagrams_out >= 1)
+        assert(srv.stun.stats.stun_requests_replied >= 1)
+        cli.close(std.sys.Clock.now())
+        flush_client(mut cli, cli_udp, 0, std.sys.Clock.now())
+    }
+}
+
+test "wt_request_authorized handles multi-byte UTF-8 without crashing and uses constant-time token compare" {
+    let tok = "super-secret-token-123"
+    // Multi-byte UTF-8 where byte 7 falls inside a 3-byte or 4-byte codepoint.
+    let utf8_hdrs: Vec<h3.Field> = [h3.field("authorization", "ééééééé")]
+    assert(!wt_request_authorized(tok, "", utf8_hdrs))
+    let emoji_hdrs: Vec<h3.Field> = [h3.field("authorization", "🔥🔥secret")]
+    assert(!wt_request_authorized(tok, "", emoji_hdrs))
+    // Valid Bearer with mixed case and extra ASCII whitespace.
+    let ok_hdrs: Vec<h3.Field> = [h3.field("authorization", "  bEaReR   super-secret-token-123  ")]
+    assert(wt_request_authorized(tok, "", ok_hdrs))
+    // Wrong token rejected.
+    let bad_hdrs: Vec<h3.Field> = [h3.field("authorization", "Bearer super-secret-token-124")]
+    assert(!wt_request_authorized(tok, "", bad_hdrs))
+    // Query param token works.
+    assert(wt_request_authorized(tok, "foo=1&token=super-secret-token-123", []))
+    assert(!wt_request_authorized(tok, "token=wrong", []))
+}
+
+test "unauthenticated H3 DATA and DATAGRAM injection blocked before WT session acceptance" {
+    provide { UdpBatchSys, std.sys.Clock.Live, std.sys.Random.Live } {
+        let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall()
+        let (ca_pem, leaf_id) = make_test_ca_and_leaf(wall)?
+        let ids = Vec.new_linear<vtls.ServerIdentity>()
+        ids.push_linear(move leaf_id)
+        let srv_tls = vtls.TlsServer.from_config(vtls.ServerConfig {
+            identities: ids,
+            fallback: .Some(0),
+            alpn: ["h3"],
+        })?
+        let srv_udp = DualStackUdp.bind("127.0.0.1", "::1", 0, false, UDP_DEFAULT_BUF_BYTES) catch {
+            e => { srv_tls.close(); fail e }
+        }
+        let cert = generate_wt_cert(WT_DEFAULT_CERT_VALIDITY_NS, []) catch {
+            e => { srv_tls.close(); srv_udp.close(); fail e }
+        }
+        cert.wipe()
+        let qcfg = quic.Config {
+            idle_ms: 15000,
+            handshake_ms: 10000,
+            keep_alive_ms: 0,
+            window: 4 * 1024 * 1024,
+            stream_window: 1024 * 1024,
+            send_buffer: 1024 * 1024,
+            streams_bidi: 64,
+            streams_uni: 64,
+            datagrams: true,
+            max_mtu: 1452,
+            max_udp_payload: UDP_RX_STRIDE,
+            min_cwnd: WT_DEFAULT_MIN_CWND,
+        }
+        let srv = RhageWTServer {
+            config: RhageWTConfig {
+                port: srv_udp.port,
+                allow_ipv6: false,
+                echo_mode: true,
+                send_welcome_uni: false,
+                auth_token: "top-secret",
+            },
+            cert,
+            udp: srv_udp,
+            stun: StunDemux.new(),
+            stats: RhageWTStats { port: srv_udp.port, has_v6: srv_udp.has_v6 },
+            router: quic.Router.new(qcfg, test_seed(0x31), test_seed(0x32)),
+            tls: srv_tls,
+            peers: Vec.new_linear<PeerConn>(),
+            rx_batch: UdpRxBatch.new(UDP_MAX_BATCH),
+            tx_v4: UdpTxBatch.new(),
+            tx_v6: UdpTxBatch.new(),
+            tx_scratch: std.bytes.Bytes.with_capacity(65536),
+            events: std.VecDeque.new<RhageWTEvent>(),
+        }
+        defer srv.close()
+
+        let cli_udp = DualStackUdp.bind("127.0.0.1", "::1", 0, false, UDP_DEFAULT_BUF_BYTES)?
+        defer cli_udp.close()
+        let cli_tls = make_test_client_tls(ca_pem.view_of())?
+        let server_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", srv.port()) catch {
+            e => { cli_tls.close(); fail e }
+        }
+        let cli_qconn = quic.Conn.client(cli_tls, qcfg, test_seed(0x33), 0, server_addr, now, wall) catch {
+            e => { cli_tls.close(); fail e }
+        }
+        cli_tls.close()
+        let cli = h3link.Link.new(move cli_qconn, h3.Config { server: false, datagrams: true, webtransport: true })
+        defer cli.free()
+
+        let cli_rx = UdpRxBatch.new(16)
+        let sent_attack = false
+        let got_401 = false
+        let leaked_event = false
+
+        for _ in 0..160u64 {
+            let t = std.sys.Clock.now()
+            let w = std.sys.Clock.wall()
+            if !sent_attack && cli.http.peer() is .Some(_) {
+                // Attempt unauthenticated POST /health with body data, unauthenticated /wt CONNECT, and raw QUIC datagram for stream 0.
+                let s0 = cli.http.request([
+                    h3.field(":method", "POST"),
+                    h3.field(":scheme", "https"),
+                    h3.field(":authority", "localhost:${srv.port()}"),
+                    h3.field(":path", "/health"),
+                ], false)?
+                cli.http.send(s0, "injected-unauth-body", true)?
+                let _ = cli.http.connect_session("localhost:${srv.port()}", "/wt", [])?
+                // Raw QUIC datagram targeting quarter-stream-id 0 (stream 0) before any WT session exists.
+                let _ = cli.quic.send_datagram([0u8, 0xde, 0xad, 0xbe, 0xef])
+                sent_attack = true
+            }
+            flush_client(mut cli, cli_udp, 0, t)
+            srv.step(t, w)
+            while srv.next_event() is .Some(ev) {
+                match ev {
+                    .StreamData { .. } | .StreamEnd { .. } | .Datagram { .. } | .SessionOpened { .. } => {
+                        leaked_event = true
+                    }
+                    _ => ()
+                }
+            }
+            let n = cli_udp.recv_batch(0, mut cli_rx, 16)
+            for i in 0..n {
+                let .Some(from) = cli_rx.packet_addr(i) else { continue }
+                cli.datagram(0, from, cli_rx.packet_bytes(i), t)
+            }
+            if t >= cli.wake_at() { cli.wake(t) }
+            while cli.next_event(t) is .Some(ev) {
+                if ev is .Headers { fields, .. } {
+                    if (h3.find_field(fields, ":status") ?? "") == "401" { got_401 = true }
+                }
+            }
+            if got_401 { break }
+        }
+        assert(got_401)
+        assert(!leaked_event)
+        assert(srv.stats.datagrams_in == 0)
+        assert(srv.stats.stream_bytes_in == 0)
+        assert(srv.stats.active_sessions == 0)
+    }
+}
+
+test "punch peer filtering, count cap, JSON parsing, cert SAN normalization, validity and key wipe" {
+    provide { UdpBatchSys, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Hardened is_allowed_punch_peer checks.
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("198.51.100.1", 0)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("0.0.0.1", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("224.0.0.1", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("240.0.0.1", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("255.255.255.255", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("169.254.1.1", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("fe80::1", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("ff02::1", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("::ffff:169.254.1.1", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("::ffff:224.0.0.1", 5000)?))
+        assert(!is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("::ffff:0.0.0.1", 5000)?))
+        assert(is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("198.51.100.1", 5000)?))
+        assert(is_allowed_punch_peer(std.sys.SocketAddr.parse_ip("127.0.0.1", 5000)?))
+        assert(!is_allowed_punch_peer_with(std.sys.SocketAddr.parse_ip("127.0.0.1", 5000)?, false))
+        assert(!is_allowed_punch_peer_with(std.sys.SocketAddr.parse_ip("::1", 5000)?, false))
+        assert(!is_allowed_punch_peer_with(std.sys.SocketAddr.parse_ip("::ffff:127.0.0.1", 5000)?, false))
+
+        // Count cap <= 8 in build_punch_probes.
+        let d = StunDemux.new()
+        let probes = d.build_punch_probes(std.sys.SocketAddr.parse_ip("198.51.100.1", 5000)?, 100)?
+        assert(probes.len() == MAX_PUNCH_PROBE_COUNT)
+
+        // STUN exact length, sender check, and timeout expiration.
+        let tx = new_stun_tx_id()?
+        let srv_a = std.sys.SocketAddr.parse_ip("198.51.100.10", 3478)?
+        let srv_b = std.sys.SocketAddr.parse_ip("198.51.100.11", 3478)?
+        let resp = encode_stun_binding_response(tx, std.sys.SocketAddr.parse_ip("203.0.113.5", 4444)?)
+        // Trailing byte must fail exact length check.
+        let bad_resp = resp.clone()
+        bad_resp.push(0u8)
+        let trailing_ok = try { let _ = parse_stun_message(bad_resp.view_of())?; true } catch { StunError.InvalidLength => false, _ => fail TestFail {} }
+        assert(!trailing_ok)
+        // Wrong sender must not match probe registered for srv_a.
+        d.register_probe(tx, "198.51.100.10:3478", 1_000_000)
+        let _ = d.handle_packet(resp.view_of(), srv_b, 2_000_000)
+        assert(d.stats.stun_responses_matched == 0)
+        // Expired probe (> DEFAULT_STUN_TIMEOUT_NS) must not match.
+        let _ = d.handle_packet(resp.view_of(), srv_a, 1_000_000 + DEFAULT_STUN_TIMEOUT_NS + 1)
+        assert(d.stats.stun_responses_matched == 0)
+        // Fresh probe from right sender matches.
+        d.register_probe(tx, "198.51.100.10:3478", 5_000_000)
+        let _ = d.handle_packet(resp.view_of(), srv_a, 7_000_000)
+        assert(d.stats.stun_responses_matched == 1)
+
+        // Trailing-dot FQDN SAN normalization & deduplication must not crash TlsServer.
+        let cert = generate_wt_cert(1000, ["Example.Local.", "example.local", "LOCALHOST."])?
+        assert(cert.not_after.ns - cert.not_before.ns == WT_DEFAULT_CERT_VALIDITY_NS)
+        let tls = cert.to_tls_server(["h3"])?
+        tls.close()
+        cert.wipe()
+
+        // Deterministic cert > 14d must fail.
+        let wall = std.sys.Clock.wall()
+        let too_long = try {
+            let _ = generate_wt_cert_deterministic(
+                "test",
+                vtls.CertValidity {
+                    not_before: wall,
+                    not_after: std.time.Timestamp { ns: wall.ns + WT_MAX_CERT_VALIDITY_NS + 1 },
+                },
+                [0x11; 32],
+                [0x01; 16],
+                [],
+            )?
+            true
+        } catch {
+            CertGenError.WriteFailed { .. } => false
+            _ => fail TestFail {}
+        }
+        assert(!too_long)
+
+        // RhageWTServer.new wipes cert.key_scalar immediately while preserving hash/PEM; IPv6 host bracketed in cert_info_json.
+        let srv = RhageWTServer.new(RhageWTConfig {
+            bind_v4: "127.0.0.1",
+            allow_ipv6: false,
+            port: 0,
+            wt_host: "2001:db8::1",
+        })?
+        defer srv.close()
+        assert(srv.cert.key_scalar == [0u8; 32])
+        assert(srv.cert.hash_hex.len() == 64)
+        assert(srv.cert.hash_base64.len() == 44)
+        let info = srv.cert_info_json("")
+        assert(info.contains("https://[2001:db8::1]:${srv.port()}/wt"))
+        // IPv6 punch on IPv4-only server fails early without sending probes.
+        let v6_punch_ok = try { let _ = srv.punch_peer("[2001:db8::2]:4444", 3)?; true } catch { StunError.UnsupportedFamily => false, _ => fail TestFail {} }
+        assert(!v6_punch_ok)
+
+        // json_escape escapes control chars < 0x20.
+        assert(json_escape("a\x01b") == "a\\u0001b")
+        // parse_punch_addr parses escaped JSON with std.json.Cursor.
+        assert(parse_punch_addr("{\"addr\":\"198.51.100.1:4000\"}") == .Some("198.51.100.1:4000"))
+        assert(parse_punch_addr("not-json") is .None)
+
+        // DualStackUdp.bind rejects IPv6 in bind_v4; recv_batch max_count=0 returns 0.
+        let bad_bind = try {
+            let u = DualStackUdp.bind("::1", "::1", 0, false, UDP_DEFAULT_BUF_BYTES)?
+            u.close()
+            true
+        } catch {
+            std.Malformed { .. } => false
+            _ => fail TestFail {}
+        }
+        assert(!bad_bind)
+        let rx = UdpRxBatch.new(4)
+        assert(srv.udp.recv_batch(0, mut rx, 0) == 0)
+    }
+}
+
+priv struct BurstPacket {
+    at: u64
+    from_server: bool
+    bytes: Vec<u8>
+}
+
+priv fn put_link(mut dst: Option<h3link.Link>, move l: h3link.Link) {
+    let prev = std.mem.replace<Option<h3link.Link>>(mut dst, .Some(move l))
+    if move prev is .Some(old) { old.free() }
+}
+
+priv fn drop_link(move opt: Option<h3link.Link>) {
+    if move opt is .Some(l) { l.free() }
+}
+
+test "20pct burst=4 s2c packet drops do not stall QUIC/WebTransport datagrams over 300 datagrams" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let wall = std.sys.Clock.wall()
+        let (ca_pem, leaf_id) = make_test_ca_and_leaf(wall)?
+        let ids = Vec.new_linear<vtls.ServerIdentity>()
+        ids.push_linear(move leaf_id)
+        let srv_tls = vtls.TlsServer.from_config(vtls.ServerConfig {
+            identities: ids,
+            fallback: .Some(0),
+            alpn: ["h3"],
+        })?
+        defer srv_tls.close()
+        let cli_tls = make_test_client_tls(ca_pem.view_of())?
+        let qcfg = quic.Config {
+            idle_ms: 30000,
+            handshake_ms: 10000,
+            keep_alive_ms: 15000,
+            window: 4 * 1024 * 1024,
+            stream_window: 1024 * 1024,
+            send_buffer: 1024 * 1024,
+            streams_bidi: 64,
+            streams_uni: 64,
+            datagrams: true,
+            max_mtu: 1452,
+            max_udp_payload: UDP_RX_STRIDE,
+            min_cwnd: WT_DEFAULT_MIN_CWND,
+        }
+        let router = quic.Router.new(qcfg, test_seed(0x61), test_seed(0x62))
+        defer router.wipe()
+        let srv_addr = std.sys.SocketAddr.localhost(18775)
+        let cli_addr = std.sys.SocketAddr.localhost(49152)
+        let now: u64 = 1_000_000
+        let cli_q = quic.Conn.client(cli_tls, qcfg, test_seed(0x63), 0, srv_addr, now, wall) catch {
+            e => { cli_tls.close(); fail e }
+        }
+        cli_tls.close()
+        let cli = h3link.Link.new(move cli_q, h3.Config { server: false, datagrams: true, webtransport: true })
+        defer cli.free()
+        let srv_opt: Option<h3link.Link> = .None
+        defer drop_link(move srv_opt)
+        let flying: Vec<BurstPacket> = []
+        let out = std.bytes.Bytes.new()
+        let srv_session: Option<u64> = .None
+        let cli_sent_connect = false
+
+        // Complete QUIC + H3 + WebTransport session handshake without loss first.
+        for _ in 0..80u64 {
+            now += 2_000_000
+            let due = std.mem.take(mut flying)
+            for f in due {
+                if f.at > now { flying.push(f.clone()); continue }
+                if f.from_server {
+                    cli.datagram(0, srv_addr, f.bytes.view_of(), now)
+                } else {
+                    match move router.route(srv_tls, 0, cli_addr, f.bytes.view_of(), now, wall) {
+                        .New { conn, .. } => {
+                            let l = h3link.Link.new(move conn, h3.Config { server: true, datagrams: true, connect: true, webtransport: true })
+                            l.datagram(0, cli_addr, f.bytes.view_of(), now)
+                            put_link(mut srv_opt, move l)
+                        }
+                        .Known { .. } => {
+                            let taken = std.mem.replace<Option<h3link.Link>>(mut srv_opt, .None)
+                            if move taken is .Some(l) {
+                                l.datagram(0, cli_addr, f.bytes.view_of(), now)
+                                put_link(mut srv_opt, move l)
+                            }
+                        }
+                        .Reply { .. } | .Drop => ()
+                    }
+                }
+            }
+            if now >= cli.wake_at() { cli.wake(now) }
+            while cli.next_event(now) is .Some(_) { () }
+            if !cli_sent_connect && cli.http.peer() is .Some(_) {
+                let _ = cli.http.connect_session("localhost:18775", "/wt", [])?
+                cli_sent_connect = true
+            }
+            loop {
+                out.clear()
+                let .Some(t) = cli.transmit(now, mut out, 16) else { break }
+                let at: u64 = 0
+                while at < out.len() {
+                    let end = std.num.min(out.len(), at + t.size)
+                    flying.push(BurstPacket { at: now + 500_000, from_server: false, bytes: std.slice.to_vec(out.view_of()[at..end]) })
+                    at = end
+                }
+            }
+            let taken = std.mem.replace<Option<h3link.Link>>(mut srv_opt, .None)
+            if move taken is .Some(l) {
+                if now >= l.wake_at() { l.wake(now) }
+                while l.next_event(now) is .Some(ev) {
+                    match move ev {
+                        .Headers { stream, head, .. } => {
+                            if head is .Request && l.http.wants_session(stream) {
+                                let _ = try { l.http.accept_session(stream, [])?; true } catch {
+                                    h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => false
+                                }
+                            }
+                        }
+                        .Session { session } => { srv_session = .Some(session) }
+                        _ => ()
+                    }
+                }
+                loop {
+                    out.clear()
+                    let .Some(t) = l.transmit(now, mut out, 16) else { break }
+                    let at: u64 = 0
+                    while at < out.len() {
+                        let end = std.num.min(out.len(), at + t.size)
+                        flying.push(BurstPacket { at: now + 500_000, from_server: true, bytes: std.slice.to_vec(out.view_of()[at..end]) })
+                        at = end
+                    }
+                }
+                router.sync(1, mut l.quic)
+                put_link(mut srv_opt, move l)
+            }
+            if srv_session is .Some(_) { break }
+        }
+        let .Some(sess) = srv_session else { fail TestFail {} }
+
+        // Stream 360 FEC-sized (1150B) WT datagrams at ~180 pkt/s under Gilbert-Elliott 20% burst=4 S->C loss.
+        let rng: u32 = 42u32 ^ 0x9e3779b9u32
+        let in_bad = false
+        let payload = Vec.filled<u8>(WT_FEC_DATAGRAM_BYTES, 0x5au8)
+        let sent_count: u64 = 0
+        let s2c_emitted: u64 = 0
+        let s2c_dropped: u64 = 0
+        let cli_rx_dgrams: u64 = 0
+        let max_dq: u64 = 0
+        let last_dq: u64 = 0
+        let min_window_emitted: u64 = 1_000_000
+        let win_start_ns = now
+        let win_start_emitted: u64 = 0
+        let next_frame_at = now
+        let target_dgrams: u64 = 360
+
+        for _ in 0..1600u64 {
+            now += 1_500_000
+            let due = std.mem.take(mut flying)
+            for f in due {
+                if f.at > now { flying.push(f.clone()); continue }
+                if f.from_server {
+                    cli.datagram(0, srv_addr, f.bytes.view_of(), now)
+                } else {
+                    let taken = std.mem.replace<Option<h3link.Link>>(mut srv_opt, .None)
+                    if move taken is .Some(l) {
+                        l.datagram(0, cli_addr, f.bytes.view_of(), now)
+                        put_link(mut srv_opt, move l)
+                    }
+                }
+            }
+            if now >= cli.wake_at() { cli.wake(now) }
+            while cli.next_event(now) is .Some(ev) {
+                if ev is .Datagram { bytes, .. } {
+                    assert(bytes.len() == WT_FEC_DATAGRAM_BYTES)
+                    cli_rx_dgrams += 1
+                }
+            }
+            loop {
+                out.clear()
+                let .Some(t) = cli.transmit(now, mut out, 16) else { break }
+                let at: u64 = 0
+                while at < out.len() {
+                    let end = std.num.min(out.len(), at + t.size)
+                    flying.push(BurstPacket { at: now + 500_000, from_server: false, bytes: std.slice.to_vec(out.view_of()[at..end]) })
+                    at = end
+                }
+            }
+            let taken = std.mem.replace<Option<h3link.Link>>(mut srv_opt, .None)
+            if move taken is .Some(l) {
+                if now >= l.wake_at() { l.wake(now) }
+                while l.next_event(now) is .Some(_) { () }
+                if sent_count < target_dgrams && now >= next_frame_at {
+                    next_frame_at += 16_666_667
+                    for _ in 0..3u64 {
+                        if sent_count < target_dgrams {
+                            assert(l.send_datagram(sess, payload.view_of()))
+                            sent_count += 1
+                        }
+                    }
+                }
+                loop {
+                    out.clear()
+                    let .Some(t) = l.transmit(now, mut out, 16) else { break }
+                    let at: u64 = 0
+                    while at < out.len() {
+                        let end = std.num.min(out.len(), at + t.size)
+                        let pkt = std.slice.to_vec(out.view_of()[at..end])
+                        at = end
+                        s2c_emitted += 1
+                        rng = rng.wrapping_add(0x6d2b79f5u32)
+                        let x = (rng ^ (rng >> 15)).wrapping_mul(1u32 | rng)
+                        let y = x.wrapping_add((x ^ (x >> 7)).wrapping_mul(61u32 | x)) ^ x
+                        let roll = ((y ^ (y >> 14)).to_f64()) / 4294967296.0
+                        if in_bad {
+                            if roll < 0.25 { in_bad = false }
+                        } else if roll < 0.0625 {
+                            in_bad = true
+                        }
+                        if in_bad {
+                            s2c_dropped += 1
+                        } else {
+                            flying.push(BurstPacket { at: now + 500_000, from_server: true, bytes: pkt })
+                        }
+                    }
+                }
+                last_dq = l.quic.datagram_queue_len()
+                max_dq = std.num.max(max_dq, last_dq)
+                if sent_count < target_dgrams && now - win_start_ns >= 500_000_000 {
+                    let window_emitted = s2c_emitted - win_start_emitted
+                    min_window_emitted = std.num.min(min_window_emitted, window_emitted)
+                    win_start_ns = now
+                    win_start_emitted = s2c_emitted
+                }
+                put_link(mut srv_opt, move l)
+            }
+            if sent_count >= target_dgrams && flying.is_empty() && last_dq == 0 {
+                break
+            }
+        }
+        // Clean up server link.
+        let final_srv = std.mem.replace<Option<h3link.Link>>(mut srv_opt, .None)
+        let final_dq: u64 = 0
+        if move final_srv is .Some(l) {
+            final_dq = l.quic.datagram_queue_len()
+            // Also verify oversized datagram returns false cleanly.
+            let huge = Vec.filled<u8>(2000, 0x11u8)
+            assert(!l.send_datagram(sess, huge.view_of()))
+            l.free()
+        }
+        assert(sent_count == target_dgrams)
+        assert(s2c_emitted >= target_dgrams)
+        assert(s2c_dropped > 20)
+        assert(cli_rx_dgrams >= 200)
+        assert(min_window_emitted >= 60)
+        assert(max_dq <= 32)
+        assert(final_dq == 0)
+    }
+}
+
+test "wt-punch body cap (413), close_session decrements active_sessions, send_datagram oversized returns false, flush emits immediately" {
+    provide { UdpBatchSys, std.sys.Clock.Live, std.sys.Random.Live } {
+        let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall()
+        let (ca_pem, leaf_id) = make_test_ca_and_leaf(wall)?
+        let ids = Vec.new_linear<vtls.ServerIdentity>()
+        ids.push_linear(move leaf_id)
+        let srv_tls = vtls.TlsServer.from_config(vtls.ServerConfig {
+            identities: ids,
+            fallback: .Some(0),
+            alpn: ["h3"],
+        })?
+        let srv_udp = DualStackUdp.bind("127.0.0.1", "::1", 0, false, UDP_DEFAULT_BUF_BYTES) catch {
+            e => { srv_tls.close(); fail e }
+        }
+        let cert = generate_wt_cert(WT_DEFAULT_CERT_VALIDITY_NS, []) catch {
+            e => { srv_tls.close(); srv_udp.close(); fail e }
+        }
+        cert.wipe()
+        let qcfg = quic.Config {
+            idle_ms: 15000,
+            handshake_ms: 10000,
+            keep_alive_ms: 0,
+            window: 4 * 1024 * 1024,
+            stream_window: 1024 * 1024,
+            send_buffer: 1024 * 1024,
+            streams_bidi: 64,
+            streams_uni: 64,
+            datagrams: true,
+            max_mtu: 1452,
+            max_udp_payload: UDP_RX_STRIDE,
+            min_cwnd: WT_DEFAULT_MIN_CWND,
+        }
+        let srv = RhageWTServer {
+            config: RhageWTConfig {
+                port: srv_udp.port,
+                allow_ipv6: false,
+                echo_mode: false,
+                send_welcome_uni: false,
+            },
+            cert,
+            udp: srv_udp,
+            stun: StunDemux.new(),
+            stats: RhageWTStats { port: srv_udp.port, has_v6: srv_udp.has_v6 },
+            router: quic.Router.new(qcfg, test_seed(0x71), test_seed(0x72)),
+            tls: srv_tls,
+            peers: Vec.new_linear<PeerConn>(),
+            rx_batch: UdpRxBatch.new(UDP_MAX_BATCH),
+            tx_v4: UdpTxBatch.new(),
+            tx_v6: UdpTxBatch.new(),
+            tx_scratch: std.bytes.Bytes.with_capacity(65536),
+            events: std.VecDeque.new<RhageWTEvent>(),
+        }
+        defer srv.close()
+
+        let cli_udp = DualStackUdp.bind("127.0.0.1", "::1", 0, false, UDP_DEFAULT_BUF_BYTES)?
+        defer cli_udp.close()
+        let cli_tls = make_test_client_tls(ca_pem.view_of())?
+        let server_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", srv.port()) catch {
+            e => { cli_tls.close(); fail e }
+        }
+        let cli_qconn = quic.Conn.client(cli_tls, qcfg, test_seed(0x73), 0, server_addr, now, wall) catch {
+            e => { cli_tls.close(); fail e }
+        }
+        cli_tls.close()
+        let cli = h3link.Link.new(move cli_qconn, h3.Config { server: false, datagrams: true, webtransport: true })
+        defer cli.free()
+
+        let cli_rx = UdpRxBatch.new(16)
+        let sent_reqs = false
+        let got_413 = false
+        let opened_conn: Option<(u64, u64)> = .None
+        let got_flushed_dg = false
+
+        for _ in 0..240u64 {
+            let t = std.sys.Clock.now()
+            let w = std.sys.Clock.wall()
+            if !sent_reqs && cli.http.peer() is .Some(_) {
+                let _ = cli.http.connect_session("localhost:${srv.port()}", "/wt", [])?
+                let ps = cli.http.request([
+                    h3.field(":method", "POST"),
+                    h3.field(":scheme", "https"),
+                    h3.field(":authority", "localhost:${srv.port()}"),
+                    h3.field(":path", "/wt-punch"),
+                ], false)?
+                let big = Vec.filled<u8>(MAX_PUNCH_BODY_BYTES + 64, 'a')
+                cli.http.send(ps, big.view_of(), true)?
+                sent_reqs = true
+            }
+            flush_client(mut cli, cli_udp, 0, t)
+            srv.step(t, w)
+            while srv.next_event() is .Some(ev) {
+                if ev is .SessionOpened { conn, session } {
+                    opened_conn = .Some((conn, session))
+                    // Oversized datagram must return false and NOT increment datagrams_out.
+                    let huge = Vec.filled<u8>(2000, 0xaa)
+                    assert(!srv.send_datagram(conn, session, huge.view_of()))
+                    assert(srv.stats.datagrams_out == 0)
+                    // Valid datagram + immediate flush() must transmit on wire without step().
+                    assert(srv.send_datagram(conn, session, "hello-flush"))
+                    assert(srv.stats.datagrams_out == 1)
+                    srv.flush(t)
+                }
+            }
+            let n = cli_udp.recv_batch(0, mut cli_rx, 16)
+            for i in 0..n {
+                let .Some(from) = cli_rx.packet_addr(i) else { continue }
+                cli.datagram(0, from, cli_rx.packet_bytes(i), t)
+            }
+            if t >= cli.wake_at() { cli.wake(t) }
+            while cli.next_event(t) is .Some(ev) {
+                match ev {
+                    .Headers { fields, .. } => {
+                        if (h3.find_field(fields, ":status") ?? "") == "413" { got_413 = true }
+                    }
+                    .Datagram { bytes, .. } => {
+                        if bytes.len() == 11 { got_flushed_dg = true }
+                    }
+                    _ => ()
+                }
+            }
+            if got_413 && got_flushed_dg && opened_conn is .Some(_) { break }
+        }
+        assert(got_413)
+        assert(got_flushed_dg)
+        let .Some((conn, sess)) = opened_conn else { fail TestFail {} }
+        assert(srv.stats.active_sessions == 1)
+        assert(srv.close_session(conn, sess, 0, "done"))
+        assert(srv.stats.active_sessions == 0)
+    }
+}

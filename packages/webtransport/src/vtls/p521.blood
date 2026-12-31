@@ -1,0 +1,156 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// ECDH on P-521 (SEC 1, FIPS 186-4 D.1.2.5) for servers that accept no smaller curve. Certificates on P-521 are not
+/// supported. The scalar loop takes the same path for every scalar: a fixed 4-bit window, complete addition formulas
+/// (Renes, Costello and Batina 2016, algorithm 4) and a table read that touches every entry. Tests: interop/.
+namespace vtls
+
+/// Bytes of a scalar and of a coordinate.
+pub const P521_LEN: u64 = 66
+
+// p = 2^521 - 1, so -1/p mod 2^64 is 1, R = 2^576 is 2^55 mod p and R^2 is 2^110.
+priv const P521_P: [u64; 9] = [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x1ff]
+priv const P521_ONE: [u64; 9] = [0x80000000000000, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const P521_RR: [u64; 9] = [0, 0x400000000000, 0, 0, 0, 0, 0, 0, 0]
+priv const P521_N: [u64; 9] = [0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x1ff]
+priv const P521_B: [u64; 9] = [0xef451fd46b503f00, 0x3573df883d2c34f1, 0x1652c0bd3bb1bf07, 0x56193951ec7e937b, 0xb8b489918ef109e1, 0xa2da725b99b315f3, 0x929a21a0b68540ee, 0x953eb9618e1c9a1f, 0x51]
+priv const P521_GX: [u64; 9] = [0xf97e7e31c2e5bd66, 0x3348b3c1856a429b, 0xfe1dc127a2ffa8de, 0xa14b5e77efe75928, 0xf828af606b4d3dba, 0x9c648139053fb521, 0x9e3ecb662395b442, 0x858e06b70404e9cd, 0xc6]
+priv const P521_GY: [u64; 9] = [0x88be94769fd16650, 0x353c7086a272c240, 0xc550b9013fad0761, 0x97ee72995ef42640, 0x17afbd17273e662c, 0x98f54449579b4468, 0x5c8a5fb42c7d1bd9, 0x39296a789a3bc004, 0x118]
+
+/// (X : Y : Z) in Montgomery form; infinity is (0 : 1 : 0).
+@derive(Copy)
+priv struct P521Pt { priv x: [u64; 9], priv y: [u64; 9], priv z: [u64; 9] }
+
+priv fn p521_mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let t: [u64; 10] = [0; 10]
+    mont_mul_raw(mut t, a, b, P521_P, 9, 1)
+    let out: [u64; 9] = [0; 9]
+    mont_reduce(mut out, t, P521_P, 9)
+    out
+}
+
+// Both operands are below 2^521, so the sum never carries out of nine limbs.
+priv fn p521_add(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let t: [u64; 10] = [0; 10]
+    let _ = mont_add_into(mut t, a, b, 9)
+    let out: [u64; 9] = [0; 9]
+    mont_reduce(mut out, t, P521_P, 9)
+    out
+}
+
+priv fn p521_sub(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let d: [u64; 9] = [0; 9]
+    let borrow = mont_sub_into(mut d, a, b, 9)
+    let up: [u64; 9] = [0; 9]
+    let _ = mont_add_into(mut up, d, P521_P, 9)
+    mont_copy_if(borrow, mut d, up, 9)
+    d
+}
+
+priv fn p521_sum(p: P521Pt, q: P521Pt, b: [u64; 9]) -> P521Pt {
+    let t0 = p521_mul(p.x, q.x)
+    let t1 = p521_mul(p.y, q.y)
+    let t2 = p521_mul(p.z, q.z)
+    let t3 = p521_sub(p521_mul(p521_add(p.x, p.y), p521_add(q.x, q.y)), p521_add(t0, t1))
+    let t4 = p521_sub(p521_mul(p521_add(p.y, p.z), p521_add(q.y, q.z)), p521_add(t1, t2))
+    let y3 = p521_sub(p521_mul(p521_add(p.x, p.z), p521_add(q.x, q.z)), p521_add(t0, t2))
+    let x3 = p521_sub(y3, p521_mul(b, t2))
+    x3 = p521_add(x3, p521_add(x3, x3))
+    let z3 = p521_sub(t1, x3)
+    x3 = p521_add(t1, x3)
+    t2 = p521_add(t2, p521_add(t2, t2))
+    y3 = p521_sub(p521_sub(p521_mul(b, y3), t2), t0)
+    y3 = p521_add(y3, p521_add(y3, y3))
+    t0 = p521_sub(p521_add(t0, p521_add(t0, t0)), t2)
+    P521Pt {
+        x: p521_sub(p521_mul(t3, x3), p521_mul(t4, y3))
+        y: p521_add(p521_mul(x3, z3), p521_mul(t0, y3))
+        z: p521_add(p521_mul(t4, z3), p521_mul(t3, t0))
+    }
+}
+
+/// The point an uncompressed encoding names, if it is on the curve.
+priv fn p521_read(b: [u8]) -> Option<P521Pt> {
+    if b.len != 133 || b[0] != 4 { return .None }
+    let x: [u64; 9] = [0; 9]
+    let y: [u64; 9] = [0; 9]
+    mont_load_be(mut x, b[1..67])
+    mont_load_be(mut y, b[67..133])
+    if !mont_less(x, P521_P, 9) || !mont_less(y, P521_P, 9) { return .None }
+    let p = P521Pt { x: p521_mul(x, P521_RR), y: p521_mul(y, P521_RR), z: P521_ONE }
+    // y^2 = x^3 - 3x + b
+    let right = p521_sub(p521_mul(p521_mul(p.x, p.x), p.x), p521_add(p.x, p521_add(p.x, p.x)))
+    if mont_eq(p521_mul(p.y, p.y), p521_add(right, p521_mul(P521_B, P521_RR)), 9) { .Some(p) } else { .None }
+}
+
+/// d·P as affine coordinates, plain numbers.
+priv fn p521_scale(d: [u8], p: P521Pt, mut x: [u64; 9], mut y: [u64; 9]) requires d.len == P521_LEN {
+    let b = p521_mul(P521_B, P521_RR)
+    let zero = P521Pt { x: [0; 9], y: P521_ONE, z: [0; 9] }
+    let table: [P521Pt; 16] = [zero; 16]
+    for i: u64 in 1..16 { table[i] = p521_sum(table[i - 1], p, b) }
+    let acc = zero
+    let pick = zero
+    for i: u64 in 0..132 {
+        for _: u64 in 0..4 { acc = p521_sum(acc, acc, b) }
+        let digit: u64 = (d[i / 2] >> (4 * (1 - i % 2)).to_u8() & 15).to_u64()
+        for k: u64 in 0..16 {
+            let hit = std.crypto.ct_is_zero_u64(k ^ digit)
+            mont_copy_if(hit, mut pick.x, table[k].x, 9)
+            mont_copy_if(hit, mut pick.y, table[k].y, 9)
+            mont_copy_if(hit, mut pick.z, table[k].z, 9)
+        }
+        acc = p521_sum(acc, pick, b)
+    }
+    // 1/z = z^(p-2), and p-2 is 521 ones with a zero at bit 1.
+    let inv = P521_ONE
+    for i: u64 in 0..521 {
+        inv = p521_mul(inv, inv)
+        if i != 519 { inv = p521_mul(inv, acc.z) }
+    }
+    let one: [u64; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0]
+    x = p521_mul(p521_mul(acc.x, inv), one)
+    y = p521_mul(p521_mul(acc.y, inv), one)
+    p521_wipe(mut acc)
+    p521_wipe(mut pick)
+    std.mem.volatile_zero_slice(mut inv)
+}
+
+priv fn p521_wipe(mut p: P521Pt) {
+    std.mem.volatile_zero_slice(mut p.x)
+    std.mem.volatile_zero_slice(mut p.y)
+    std.mem.volatile_zero_slice(mut p.z)
+}
+
+/// Whether 1 <= d < n for a 66-byte big-endian `d`.
+pub fn p521_scalar_valid(d: [u8]) -> bool requires d.len == P521_LEN {
+    let k: [u64; 9] = [0; 9]
+    mont_load_be(mut k, d)
+    let good = mont_less(k, P521_N, 9) && mont_is_zero(k, 9) == 0
+    std.mem.volatile_zero_slice(mut k)
+    good
+}
+
+/// The uncompressed public point of a `d` that `p521_scalar_valid` accepts.
+pub fn p521_public_into(d: [u8], mut out: [u8]) requires d.len == P521_LEN && out.len == 133 {
+    let g = P521Pt { x: p521_mul(P521_GX, P521_RR), y: p521_mul(P521_GY, P521_RR), z: P521_ONE }
+    let x: [u64; 9] = [0; 9]
+    let y: [u64; 9] = [0; 9]
+    p521_scale(d, g, mut x, mut y)
+    out[0] = 4
+    mont_store_be_slice(x, mut out[1..67])
+    mont_store_be_slice(y, mut out[67..133])
+}
+
+/// ECDH: the x-coordinate of d·Q. `false`: `peer` is not a point of the curve.
+pub fn p521_shared_into(d: [u8], peer: [u8], mut out: [u8]) -> bool requires d.len == P521_LEN && out.len == P521_LEN {
+    let q = p521_read(peer) ?? return false
+    let x: [u64; 9] = [0; 9]
+    let y: [u64; 9] = [0; 9]
+    p521_scale(d, q, mut x, mut y)
+    mont_store_be_slice(x, mut out)
+    std.mem.volatile_zero_slice(mut x)
+    std.mem.volatile_zero_slice(mut y)
+    true
+}

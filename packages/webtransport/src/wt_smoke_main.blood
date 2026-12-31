@@ -1,0 +1,101 @@
+namespace rhage_webtransport
+
+priv fn arg_option(args: Vec<str>, key: str) -> Option<str> {
+    for a in args {
+        if a.starts_with("$key=") { return .Some(a[key.len() + 1..a.len()].clone()) }
+    }
+    .None
+}
+
+priv fn arg_u64(args: Vec<str>, key: str, fallback: u64) -> u64 {
+    if arg_option(args, key) is .Some(v) { std.num.parse_u64(v) ?? fallback } else { fallback }
+}
+
+pub fn run_wt_smoke_cli() -> u8 needs { UdpBatchSys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    run_smoke()
+}
+
+priv fn run_smoke() -> u8 needs { UdpBatchSys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    let port = arg_u64(args, "port", 0).to_u16()
+    let seconds = arg_u64(args, "seconds", 60)
+    let max_sessions = arg_u64(args, "max_sessions", std.u64.MAX)
+    let bind_v4 = arg_option(args, "bind_v4") ?? "0.0.0.0"
+    let bind_v6 = arg_option(args, "bind_v6") ?? "::"
+    let host = arg_option(args, "host") ?? "localhost"
+    let cfg = RhageWTConfig {
+        bind_v4,
+        bind_v6,
+        port,
+        allow_ipv6: (arg_option(args, "ipv6") ?? "1") != "0",
+        extra_hosts: [],
+        echo_mode: true,
+        send_welcome_uni: true,
+    }
+    let srv = RhageWTServer.new(cfg) catch {
+        e => {
+            std.sys.Stdio.eprintln("rhage_wt_smoke: start failed: $e")
+            return 1
+        }
+    }
+    if arg_option(args, "cert_out") is .Some(p) {
+        std.sys.Fs.write(p, srv.cert.cert_pem.clone()) catch {
+            e => {
+                std.sys.Stdio.eprintln("rhage_wt_smoke: cert_out failed: $e")
+                srv.close()
+                return 1
+            }
+        }
+    }
+    if arg_option(args, "der_out") is .Some(p) {
+        std.sys.Fs.write(p, srv.cert.cert_der.clone()) catch {
+            e => {
+                std.sys.Stdio.eprintln("rhage_wt_smoke: der_out failed: $e")
+                srv.close()
+                return 1
+            }
+        }
+    }
+    let poller = std.sys.Poll.open() catch {
+        _ => {
+            std.sys.Stdio.eprintln("rhage_wt_smoke: poll open failed")
+            srv.close()
+            return 1
+        }
+    }
+    let reg_ok = try { srv.udp.register_poll(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        std.sys.Stdio.eprintln("rhage_wt_smoke: poll register failed")
+        std.sys.Poll.close(mut poller) ?? ()
+        srv.close()
+        return 1
+    }
+    let info = srv.cert_info_json(host)
+    let backend = srv.udp.backend.as_str()
+    let ready = "READY {\"port\":${srv.port()},\"has_v6\":${srv.udp.has_v6},\"udp_backend\":\"$backend\",\"cert\":$info}\n"
+    std.sys.Stdio.write_out(ready) ?? ()
+
+    let start = std.sys.Clock.now()
+    let life_ns = seconds * 1_000_000_000
+    let ready_events: Vec<std.sys.PollEvent> = []
+    while std.sys.Clock.now() - start < life_ns {
+        let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall()
+        let wake = srv.wake_at(now)
+        let wait_ns = wake - std.num.min(wake, now)
+        ready_events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready_events, .Some(wait_ns)) ?? 0
+        let tick_now = std.sys.Clock.now()
+        srv.step(tick_now, wall)
+        while srv.next_event() is .Some(_) { () }
+        if srv.stats.total_sessions >= max_sessions && srv.stats.active_sessions == 0 {
+            break
+        }
+    }
+    let st = srv.stats_snapshot()
+    let summary = "DONE conns=${st.total_connections} sessions=${st.total_sessions} dgrams_in=${st.datagrams_in} dgrams_out=${st.datagrams_out} stun_in=${st.stun.stun_packets_in} stun_replied=${st.stun.stun_requests_replied}\n"
+    std.sys.Stdio.write_out(summary) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    srv.close()
+    0
+}

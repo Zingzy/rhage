@@ -1,0 +1,52 @@
+{
+  "name": "@zingzy/rhage-client",
+  "version": "0.1.0",
+  "description": "Zero-dependency browser client SDK, <rhage-viewer>, and <pulse-viewer> Web Component for Rhage 4:4:4 remote desktop streams",
+  "type": "module",
+  "types": "./index.d.ts",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./pulse-video-client.js"
+    },
+    "./viewer": {
+      "types": "./index.d.ts",
+      "default": "./pulse-viewer.js"
+    },
+    "./worker": {
+      "types": "./index.d.ts",
+      "default": "./pulse-video-worker.js"
+    },
+    "./audio-worklet": "./pulse-audio-worklet.js",
+    "./fec.wasm": "./pulse-fec.wasm"
+  },
+  "files": [
+    "index.d.ts",
+    "pulse-video-client.js",
+    "pulse-viewer.js",
+    "pulse-video-worker.js",
+    "pulse-audio-worklet.js",
+    "pulse-fec.wasm",
+    "index.html"
+  ],
+  "scripts": {
+    "test": "node test-sdk.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Zingzy/rhage.git",
+    "directory": "web"
+  },
+  "keywords": [
+    "rhage",
+    "remote-desktop",
+    "webcodecs",
+    "webtransport",
+    "quic",
+    "fec",
+    "h264",
+    "hevc",
+    "444"
+  ]
+}

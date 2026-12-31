@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>Rhage</title>
+<style>
+  :root {
+    --bg: #05070a;
+    --glass: rgba(10, 13, 19, 0.74);
+    --glass-hover: rgba(14, 18, 26, 0.92);
+    --border: rgba(255, 255, 255, 0.09);
+    --text: #e8eef7;
+    --muted: #8b98ae;
+    --dim: #526076;
+    --emerald: #34d399;
+    --cyan: #22d3ee;
+    --amber: #f59e0b;
+    --rose: #fb7185;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased; user-select: none;
+  }
+  #stage {
+    position: fixed; inset: 0; width: 100vw; height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 45%, #0b1018 0%, var(--bg) 72%);
+  }
+  #screen {
+    width: 100vw; height: 100vh; display: block; object-fit: contain;
+    outline: none; touch-action: none; background: #000;
+  }
+  #overlay {
+    position: fixed; inset: 0; z-index: 10; pointer-events: none;
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+    background: rgba(5, 7, 10, 0.68); backdrop-filter: blur(8px);
+    opacity: 1; transition: opacity 220ms ease;
+  }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  #overlay.interactive { pointer-events: auto; }
+  .status-card {
+    display: inline-flex; align-items: center; gap: 10px; max-width: 480px;
+    padding: 10px 16px; border-radius: 999px;
+    background: rgba(12, 16, 24, 0.92); border: 1px solid var(--border);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+    font: 500 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--text); letter-spacing: 0.01em;
+  }
+  .status-card.error-mode {
+    border-radius: 14px; border-color: rgba(251, 113, 133, 0.35);
+    flex-direction: column; align-items: flex-start; gap: 8px; padding: 14px 18px;
+  }
+  .status-head { display: inline-flex; align-items: center; gap: 9px; }
+  #overlayDetail {
+    display: none; font: 400 12px/1.45 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+    color: var(--muted); user-select: text;
+  }
+  .status-card.error-mode #overlayDetail { display: block; }
+  #retryBtn {
+    display: none; height: 28px; padding: 0 12px; border-radius: 8px; border: 1px solid rgba(34, 211, 238, 0.35);
+    background: rgba(34, 211, 238, 0.14); color: var(--cyan); cursor: pointer; font: 600 11px/1 inherit;
+  }
+  #retryBtn:hover { background: rgba(34, 211, 238, 0.25); color: #fff; }
+  .status-card.can-retry #retryBtn { display: inline-flex; align-items: center; }
+
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+    background: var(--cyan); box-shadow: 0 0 10px var(--cyan);
+    transition: background 180ms ease, box-shadow 180ms ease;
+  }
+  .dot.ok { background: var(--emerald); box-shadow: 0 0 10px rgba(52, 211, 153, 0.75); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 10px rgba(245, 158, 11, 0.75); }
+  .dot.err { background: var(--rose); box-shadow: 0 0 10px rgba(251, 113, 133, 0.75); }
+  @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .dot.pulse { animation: pulseDot 1.3s ease-in-out infinite; }
+
+  #pill {
+    position: fixed; top: 12px; right: 12px; z-index: 30;
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 30px; padding: 0 7px 0 10px; border-radius: 999px;
+    background: var(--glass); border: 1px solid var(--border);
+    backdrop-filter: blur(16px) saturate(140%);
+    -webkit-backdrop-filter: blur(16px) saturate(140%);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    font-size: 11px; line-height: 1; color: var(--muted);
+    opacity: 0.88; transition: opacity 160ms ease, background 160ms ease, border-color 160ms ease;
+  }
+  #pill.hud-off { display: none; }
+  #pill:hover, #pill:focus-within { opacity: 1; background: var(--glass-hover); border-color: rgba(255, 255, 255, 0.15); }
+  .hud-metrics {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .hud-metrics strong { color: var(--text); font-weight: 600; }
+  .sep { color: var(--dim); }
+  .proto {
+    padding: 2px 6px; border-radius: 999px; font-weight: 700; font-size: 10px; letter-spacing: 0.04em;
+    border: 1px solid rgba(255, 255, 255, 0.1); background: rgba(255, 255, 255, 0.04); color: #cbd5e1;
+  }
+  .proto.quic { color: var(--emerald); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.1); }
+  .divider { width: 1px; height: 14px; background: rgba(255, 255, 255, 0.1); margin: 0 1px; }
+  .actions { display: inline-flex; align-items: center; gap: 2px; }
+  .pbtn {
+    border: 0; background: transparent; color: var(--muted); cursor: pointer;
+    height: 22px; padding: 0 7px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 4px;
+    font: 500 11px/1 inherit; white-space: nowrap;
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .pbtn:hover { background: rgba(255, 255, 255, 0.09); color: #fff; }
+  .pbtn.on { color: var(--cyan); }
+  .pbtn.muted { color: var(--amber); }
+  .pbtn.flash { color: var(--emerald); background: rgba(52, 211, 153, 0.14); }
+  .pbtn svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  #toggleBtn { padding: 0 5px; color: var(--dim); }
+  #toggleBtn:hover { color: var(--text); }
+
+  #pill.collapsed .expand-only { display: none; }
+  #pill.collapsed { padding: 0 6px 0 9px; gap: 5px; }
+
+  #clipPop {
+    position: fixed; top: 48px; right: 12px; z-index: 35; width: 260px; display: none;
+    padding: 8px; border-radius: 12px;
+    background: rgba(11, 15, 22, 0.94); border: 1px solid rgba(255, 255, 255, 0.12);
+    backdrop-filter: blur(16px); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  }
+  #clipPop.open { display: flex; gap: 6px; }
+  #clipInput {
+    flex: 1; min-width: 0; height: 28px; padding: 0 9px; border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12); background: rgba(255, 255, 255, 0.04);
+    color: var(--text); font: 12px/1 inherit; outline: none;
+  }
+  #clipInput:focus { border-color: rgba(34, 211, 238, 0.55); }
+  #clipSend {
+    height: 28px; padding: 0 10px; border-radius: 7px; border: 0; cursor: pointer;
+    background: rgba(34, 211, 238, 0.18); color: var(--cyan); font: 600 11px/1 inherit;
+  }
+  #clipSend:hover { background: rgba(34, 211, 238, 0.28); color: #fff; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Rhage Remote Desktop"></canvas>
+</div>
+
+<div id="overlay">
+  <div id="statusCard" class="status-card">
+    <span class="status-head">
+      <span id="overlayDot" class="dot pulse"></span>
+      <span id="overlayText">Connecting…</span>
+    </span>
+    <span id="overlayDetail"></span>
+    <button id="retryBtn" type="button">Reconnect</button>
+  </div>
+</div>
+
+<div id="pill" role="toolbar" aria-label="Rhage HUD">
+  <span id="dot" class="dot pulse" title="Connection state"></span>
+  <span class="hud-metrics">
+    <strong id="codecBadge" class="expand-only">H.264 4:4:4</strong>
+    <span class="sep expand-only">&middot;</span>
+    <span id="fps"><strong>0</strong> fps</span>
+    <span class="sep expand-only">&middot;</span>
+    <span id="mbps" class="expand-only"><strong>0.0</strong> Mbps</span>
+    <span class="sep expand-only">&middot;</span>
+    <span id="hudTransport" class="proto expand-only">WS</span>
+  </span>
+  <span class="divider expand-only"></span>
+  <span class="actions expand-only">
+    <button id="muteBtn" class="pbtn muted" type="button" tabindex="-1" title="Toggle Audio">
+      <svg viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path id="volWave" d="m22 9-6 6M16 9l6 6"/></svg>
+      <span id="muteLbl">Unmute</span>
+    </button>
+    <button id="clipBtn" class="pbtn" type="button" tabindex="-1" title="Send Clipboard to Remote">
+      <svg viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+      <span id="clipLbl">Clipboard</span>
+    </button>
+    <button id="fsBtn" class="pbtn" type="button" tabindex="-1" title="Toggle Fullscreen">
+      <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+      <span>Fullscreen</span>
+    </button>
+    <button id="warpBtn" class="pbtn" type="button" tabindex="-1" title="Toggle experimental Scroll Timewarp">
+      <svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/></svg>
+      <span>Warp</span>
+    </button>
+    <button id="echoBtn" class="pbtn" type="button" tabindex="-1" title="Toggle experimental Local Keystroke Echo">
+      <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8"/></svg>
+      <span>Echo</span>
+    </button>
+    <button id="resyncBtn" class="pbtn" type="button" tabindex="-1" title="Request Forced Keyframe Resync">
+      <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
+      <span>Resync</span>
+    </button>
+  </span>
+  <button id="toggleBtn" class="pbtn" type="button" tabindex="-1" title="Collapse HUD" aria-expanded="true">
+    <svg id="chevSvg" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+  </button>
+</div>
+
+<div id="clipPop">
+  <input id="clipInput" type="text" placeholder="Paste text to send to desktop…" autocomplete="off" />
+  <button id="clipSend" type="button">Send</button>
+</div>
+
+<script type="module">
+  const qs = new URLSearchParams(location.search);
+  const tok = qs.get("token") || "";
+  const withTok = (u) => (!tok || !u ? u : u + (u.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(tok));
+
+  const { PulseVideoClient } = await import(withTok("/pulse-video-client.js"));
+
+  const $ = (id) => document.getElementById(id);
+  const canvas = $("screen"), overlay = $("overlay"), statusCard = $("statusCard");
+  const overlayDot = $("overlayDot"), overlayText = $("overlayText"), overlayDetail = $("overlayDetail"), retryBtn = $("retryBtn");
+  const pill = $("pill"), dot = $("dot"), codecBadge = $("codecBadge"), fpsEl = $("fps"), mbpsEl = $("mbps"), protoEl = $("hudTransport");
+  const muteBtn = $("muteBtn"), muteLbl = $("muteLbl"), volWave = $("volWave");
+  const fsBtn = $("fsBtn"), clipBtn = $("clipBtn"), clipLbl = $("clipLbl"), warpBtn = $("warpBtn"), echoBtn = $("echoBtn"), resyncBtn = $("resyncBtn"), toggleBtn = $("toggleBtn"), chevSvg = $("chevSvg");
+  const clipPop = $("clipPop"), clipInput = $("clipInput"), clipSend = $("clipSend");
+
+  const hudMode = (qs.get("hud") || "").toLowerCase();
+  if (hudMode === "off" || hudMode === "0") pill.classList.add("hud-off");
+  else if (hudMode === "minimal") {
+    pill.classList.add("collapsed");
+    toggleBtn.setAttribute("aria-expanded", "false");
+    chevSvg.innerHTML = '<path d="m15 6-6 6 6 6"/>';
+  }
+
+  const isLoopbackHost = (h) => /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[?::1\]?)$/i.test(h || "");
+  const normProto = (p) => (p === "ws:" ? "http:" : p === "wss:" ? "https:" : p);
+  const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+  function safeOverrideUrl(raw, kind) {
+    if (!raw || typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed || /[\\\x00-\x1f]/.test(trimmed)) return "";
+    try {
+      const u = new URL(trimmed, location.href);
+      const okProto = kind === "ws" ? (u.protocol === "ws:" || u.protocol === "wss:" || u.protocol === "http:" || u.protocol === "https:") : (u.protocol === "http:" || u.protocol === "https:");
+      if (!okProto) return "";
+      const sameOrigin = normProto(u.protocol) === normProto(location.protocol) && u.host === location.host;
+      const bothLoopback = isLoopbackHost(location.hostname) && isLoopbackHost(u.hostname);
+      if (!sameOrigin && !bothLoopback) return "";
+      if (kind === "ws") {
+        const p = u.protocol === "ws:" || u.protocol === "wss:" ? u.protocol : wsProto;
+        return `${p}//${u.host}${u.pathname}${u.search}`;
+      }
+      return u.href;
+    } catch {
+      return "";
+    }
+  }
+  const wsUrl = safeOverrideUrl(qs.get("ws"), "ws") || withTok(`${wsProto}//${location.host}/ws`);
+  const wtCertHashUrl = qs.get("nowt") === "1" ? "" : (safeOverrideUrl(qs.get("wt"), "wt") || withTok("/wt-cert-hash"));
+  const fecWasmUrl = qs.get("nowt") === "1" ? "" : withTok("/pulse-fec.wasm");
+  const clipboardUrl = withTok("/clipboard");
+  const autoResize = qs.get("resize") === "1";
+  const scrollTimewarp = qs.get("timewarp") === "1";
+  const localEcho = qs.get("echo") === "1";
+  const initialMuted = qs.get("audio") !== "1";
+
+  let hasFrame = false, clipFlashTimer = 0;
+
+  function flashClip(label) {
+    clearTimeout(clipFlashTimer);
+    clipLbl.textContent = label;
+    clipBtn.classList.add("flash");
+    clipFlashTimer = setTimeout(() => { clipLbl.textContent = "Clipboard"; clipBtn.classList.remove("flash"); }, 1400);
+  }
+
+  function updateTransportBadge(transport) {
+    const isQuic = transport === "webtransport";
+    protoEl.textContent = isQuic ? "QUIC" : "WS";
+    protoEl.classList.toggle("quic", isQuic);
+  }
+
+  function formatCodecLabel(codec, is444) {
+    const c = String(codec || "");
+    const fam = c.startsWith("hvc1") || c.startsWith("hev1") ? "HEVC" : "H.264";
+    return `${fam} ${is444 ? "4:4:4" : "4:2:0"}`;
+  }
+
+  function updateState(st) {
+    const state = st.state || "connecting";
+    updateTransportBadge(st.transport);
+    const connected = state === "connected";
+    const isUnsupported = state === "unsupported";
+    const isErr = state === "error" || isUnsupported;
+    dot.className = "dot " + (connected ? "ok" : state === "reconnecting" ? "warn pulse" : isErr ? "err" : "pulse");
+    overlayDot.className = dot.className;
+    statusCard.classList.toggle("error-mode", isErr);
+    statusCard.classList.toggle("can-retry", state === "error" || state === "disconnected");
+    overlay.classList.toggle("interactive", isErr || state === "disconnected");
+
+    if (connected) {
+      overlayDetail.textContent = "";
+      overlayText.textContent = hasFrame ? "" : "Waiting for frame…";
+      if (hasFrame) overlay.classList.add("hidden");
+    } else {
+      overlay.classList.remove("hidden");
+      overlayText.textContent = isUnsupported
+        ? "Browser Unsupported"
+        : state === "reconnecting" ? "Reconnecting…"
+        : state === "disconnected" ? "Disconnected"
+        : state === "error" ? "Connection Error"
+        : "Connecting…";
+      overlayDetail.textContent = st.detail || (isUnsupported ? "This browser cannot decode the remote video stream (WebCodecs + HTTPS required)." : "");
+    }
+  }
+
+  let lastCursorObj = null;
+  function syncGlobalSnapshots(st) {
+    const snap = {
+      ...st,
+      transportLabel: st.transport === "webtransport" ? "QUIC" : "WS",
+      fps: st.visFps || 0,
+      liveFps: st.visFps || 0,
+      liveWireMbps: st.wireMbps || 0,
+      drops: st.skips || 0,
+      wtNatType: st.natType || "",
+      wtPublicAddr: st.publicAddr || "",
+      lastCursor: lastCursorObj,
+    };
+    window.__rhageStats = snap;
+    window.__pulseStats = snap;
+    window.__pulseGpuStats = snap;
+    return snap;
+  }
+
+  const client = new PulseVideoClient({
+    canvas,
+    token: tok,
+    wsUrl,
+    wtCertHashUrl,
+    fecWasmUrl,
+    clipboardUrl,
+    workerUrl: withTok("/pulse-video-worker.js"),
+    muted: initialMuted,
+    autoResize,
+    scrollTimewarp,
+    localEcho,
+    audioOptions: { workletUrl: withTok("/pulse-audio-worklet.js"), muted: initialMuted },
+    onState: (st) => {
+      updateState(st);
+      syncGlobalSnapshots(client.getStats());
+    },
+    onFramePainted: () => {
+      if (!hasFrame) { hasFrame = true; overlay.classList.add("hidden"); }
+    },
+    onStats: (st) => {
+      codecBadge.textContent = formatCodecLabel(st.codec, st.is444);
+      fpsEl.innerHTML = `<strong>${Math.round(st.visFps || 0)}</strong> fps`;
+      mbpsEl.innerHTML = `<strong>${(st.wireMbps || 0).toFixed(1)}</strong> Mbps`;
+      updateTransportBadge(st.transport);
+      syncGlobalSnapshots(st);
+    },
+    onCursor: (c) => {
+      if (c && c.t === "cursor09") lastCursorObj = c;
+      syncGlobalSnapshots(client.getStats());
+    },
+    onClipboard: (text) => {
+      if (!text) return;
+      syncGlobalSnapshots(client.getStats());
+      navigator.clipboard?.writeText?.(text).then(() => flashClip("Copied"), () => flashClip("Synced"));
+    },
+  });
+
+  function postClipboardHttp(text) {
+    if (!clipboardUrl || !text) return;
+    fetch(clipboardUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: text,
+    }).catch(() => {});
+  }
+
+  function sendClip(text) {
+    if (!text) return false;
+    client.sendClipboard(text);
+    postClipboardHttp(text);
+    flashClip("Sent");
+    return true;
+  }
+
+  function syncMute() {
+    const m = client.isMuted();
+    muteLbl.textContent = m ? "Unmute" : "Mute";
+    muteBtn.classList.toggle("muted", m);
+    volWave.setAttribute("d", m ? "m22 9-6 6M16 9l6 6" : "M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13");
+  }
+
+  muteBtn.addEventListener("click", () => {
+    client.setMuted(!client.isMuted());
+    syncMute();
+    syncGlobalSnapshots(client.getStats());
+    canvas.focus();
+  });
+
+  fsBtn.addEventListener("click", () => {
+    if (document.fullscreenElement) document.exitFullscreen?.().catch?.(() => {});
+    else document.documentElement.requestFullscreen?.().catch?.(() => {});
+    canvas.focus();
+  });
+  document.addEventListener("fullscreenchange", () => fsBtn.classList.toggle("on", Boolean(document.fullscreenElement)));
+
+  clipBtn.addEventListener("click", async () => {
+    if (clipPop.classList.contains("open")) { clipPop.classList.remove("open"); canvas.focus(); return; }
+    try {
+      if (navigator.clipboard?.readText) {
+        const text = await navigator.clipboard.readText();
+        if (text) { sendClip(text); canvas.focus(); return; }
+      }
+    } catch {}
+    clipPop.classList.add("open");
+    clipInput.value = "";
+    clipInput.focus();
+  });
+
+  function submitClipInput() {
+    const text = clipInput.value;
+    clipPop.classList.remove("open");
+    if (text) sendClip(text);
+    canvas.focus();
+  }
+  clipSend.addEventListener("click", submitClipInput);
+  clipInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); submitClipInput(); }
+    else if (e.key === "Escape") { clipPop.classList.remove("open"); canvas.focus(); }
+  });
+
+  function syncWarp() { warpBtn.classList.toggle("on", client.isScrollTimewarpEnabled()); }
+  warpBtn.addEventListener("click", () => {
+    client.setScrollTimewarp(!client.isScrollTimewarpEnabled());
+    syncWarp();
+    syncGlobalSnapshots(client.getStats());
+    canvas.focus();
+  });
+
+  function syncEcho() { echoBtn.classList.toggle("on", client.isLocalEchoEnabled()); }
+  echoBtn.addEventListener("click", () => {
+    client.setLocalEcho(!client.isLocalEchoEnabled());
+    syncEcho();
+    syncGlobalSnapshots(client.getStats());
+    canvas.focus();
+  });
+
+  resyncBtn.addEventListener("click", () => { client.requestKeyframe(); canvas.focus(); });
+  retryBtn.addEventListener("click", () => { client.connect(); canvas.focus(); });
+
+  toggleBtn.addEventListener("click", () => {
+    const collapsed = pill.classList.toggle("collapsed");
+    toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+    toggleBtn.title = collapsed ? "Expand HUD" : "Collapse HUD";
+    chevSvg.innerHTML = collapsed ? '<path d="m15 6-6 6 6 6"/>' : '<path d="m9 6 6 6-6 6"/>';
+    if (collapsed) clipPop.classList.remove("open");
+    canvas.focus();
+  });
+
+  window.addEventListener("beforeunload", () => client.destroy());
+
+  window.__rhageClient = client;
+  window.__pulseClient = client;
+  window.__pulseGpuSnapshot = () => syncGlobalSnapshots(client.getStats());
+  window.__pulseGpuSetTimewarp = (enabled) => { client.setScrollTimewarp(Boolean(enabled)); syncWarp(); return syncGlobalSnapshots(client.getStats()); };
+  window.__pulseGpuSetLocalEcho = (enabled) => { client.setLocalEcho(Boolean(enabled)); syncEcho(); return syncGlobalSnapshots(client.getStats()); };
+  window.__pulseGpuSetAudioMuted = (muted) => { client.setMuted(Boolean(muted)); syncMute(); return syncGlobalSnapshots(client.getStats()); };
+  window.__pulseGpuSendClipboard = (text) => sendClip(String(text ?? ""));
+
+  syncMute();
+  syncWarp();
+  syncEcho();
+  syncGlobalSnapshots(client.getStats());
+  client.connect();
+  canvas.focus();
+</script>
+</body>
+</html>
